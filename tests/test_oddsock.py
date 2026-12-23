@@ -663,6 +663,273 @@ for line in sys.stdin:
         self.p.command("/effort claude default")
         self.assertNotIn("claude_effort", module["load_settings"]())
 
+    def test_claude_asks_live_and_always_is_remembered_for_the_project(self):
+        cli = Path(".git/live").resolve()
+        cli.write_text("""#!/usr/bin/env python3
+import json, sys
+assert '--permission-prompt-tool' in sys.argv
+json.loads(sys.stdin.readline())
+rule = dict(type='addRules', behavior='allow', rules=[dict(toolName='Bash', ruleContent='make x')])
+print(json.dumps(dict(type='control_request', request_id='r', request=dict(subtype='can_use_tool',
+    tool_name='Bash', input=dict(command='make x', dangerouslyDisableSandbox=True), permission_suggestions=[rule]))), flush=True)
+answer = json.loads(sys.stdin.readline())['response']
+assert answer['request_id'] == 'r'
+print(json.dumps(dict(type='result', result=json.dumps(answer['response']))), flush=True)
+assert sys.stdin.read() == ''
+""")
+        cli.chmod(0o755)
+        self.p.live, self.args.claude_bin = True, str(cli)
+        for typed, behavior in (("", "deny"), ("y", "allow")):
+            with patch("builtins.input", return_value=typed):
+                self.assertEqual(json.loads(self.p.claude("go"))["behavior"], behavior)
+            self.assertEqual(self.p.allowed("claude"), [])
+        with patch("builtins.input", return_value="a"):
+            self.assertIn("updatedPermissions", json.loads(self.p.claude("go")))
+        self.assertEqual(Pair(self.args).allowed("claude"), ["Bash(make x)"])
+        self.p.command("/allow remove 1")
+        self.assertEqual(self.p.allowed("claude"), [])
+
+    def fake_codex_server(self, tools="{}", sandbox="readOnly"):
+        cli = Path(".git/server").resolve()
+        cli.write_text("""#!/usr/bin/env python3
+import json, sys
+def say(**m):
+    print(json.dumps(m), flush=True)
+if 'exec' in sys.argv:
+    say(type='item.completed', item=dict(type='agent_message', text='from exec'))
+    sys.exit()
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get('method') == 'initialized':
+        continue
+    if 'method' not in m:
+        say(method='item/completed', params=dict(item=dict(type='agentMessage', text=json.dumps(m['result']))))
+        say(method='thread/tokenUsage/updated', params=dict(tokenUsage=dict(last=dict(inputTokens=7, outputTokens=2))))
+        say(method='turn/completed', params=dict(turn=dict(status='completed')))
+        continue
+    p = m.get('params') or {}
+    if m['method'] == 'thread/start':
+        assert p['config'] == {'mcp_servers.butler.enabled': False} and p['sandbox'] == 'read-only'
+    say(id=m['id'], result={
+        'config/read': dict(config=dict(mcp_servers=dict(butler={}))),
+        'thread/start': dict(thread=dict(id='T'), sandbox=dict(type='SANDBOX', networkAccess=False)),
+        'mcpServerStatus/list': dict(data=[dict(name='butler', tools=TOOLS)]),
+    }.get(m['method'], {}))
+    if m['method'] == 'turn/start':
+        say(id=99, method='item/commandExecution/requestApproval',
+            params=dict(command="/bin/zsh -lc 'make x'", reason='needs network'))
+""".replace("TOOLS", tools).replace("SANDBOX", sandbox))
+        cli.chmod(0o755)
+        self.p.gpt = Pair.gpt.__get__(self.p)
+        self.p.catalogue = [dict(model="sol", isDefault=True)]
+        self.p.live, self.args.codex_bin = True, str(cli)
+        self.args.gpt_model = self.args.gpt_effort = None
+
+    def test_gpt_asks_live_and_always_skips_the_next_question(self):
+        self.fake_codex_server()
+        with patch("builtins.input", return_value=""):
+            self.assertEqual(json.loads(self.p.gpt("go", isolated=True)), {"decision": "decline"})
+        with patch("builtins.input", return_value="a"):
+            self.assertEqual(json.loads(self.p.gpt("go", isolated=True)), {"decision": "accept"})
+        with patch("builtins.input", side_effect=AssertionError("asked again")):
+            self.assertEqual(json.loads(self.p.gpt("go", isolated=True)), {"decision": "accept"})
+        self.assertEqual(self.p.state["usage"]["Codex"]["input_tokens"], 21)
+
+    def test_gpt_never_runs_live_with_personal_tools_or_write_access(self):
+        for options in (dict(tools="dict(nuki_unlock={})"), dict(sandbox="workspaceWrite")):
+            with self.subTest(options=options):
+                self.fake_codex_server(**options)
+                self.p.stream = Pair.stream.__get__(self.p)
+                self.assertEqual(self.p.gpt("go", isolated=True), "from exec")
+
+    def test_gpt_falls_back_when_codex_works_differently(self):
+        for old, new in (("if 'exec' in sys.argv:", "if 'app-server' in sys.argv:\n    sys.exit(2)\nif 'exec' in sys.argv:"),
+                         ("    p = m.get('params') or {}\n", "    say(id=m['id'], error=dict(message='unknown'))\n    continue\n")):
+            with self.subTest(new=new):
+                self.fake_codex_server()
+                cli = Path(self.args.codex_bin)
+                self.assertIn(old, cli.read_text())
+                cli.write_text(cli.read_text().replace(old, new))
+                self.p.stream = Pair.stream.__get__(self.p)
+                self.assertEqual(self.p.gpt("go", isolated=True), "from exec")
+
+    def test_short_view_hides_commands_and_more_shows_everything(self):
+        self.p.brief = True
+        report = "\n".join("line %d" % n for n in range(1, 31))
+
+        def respond(cmd, prompt, on):
+            for n in range(3):
+                on(dict(type="assistant", message=dict(content=[dict(
+                    type="tool_use", name="Bash", input=dict(command="noisy %d" % n))])))
+            on(dict(type="result", result=report))
+            return 0, ""
+        self.p.stream.side_effect = respond
+        self.p.claude("task")
+        shown = self.out.getvalue()
+        self.assertNotIn("noisy 1\n", shown)  # only ever on the redrawn line
+        self.assertIn("3 steps · 0m 00s\n", shown)
+        self.assertIn("line 10\n… 20 more lines", shown)
+        self.assertNotIn("line 11", shown)
+        self.p.command("/more")
+        self.assertIn("line 30", self.out.getvalue())
+        self.p.gpt.return_value = json.dumps(dict(json.loads(verdict(True, ["idea"])), checked=["proof"]))
+        self.edit()
+        self.p.command("/review")
+        shown = self.out.getvalue()
+        self.assertIn("missing check", shown)
+        self.assertIn("1 checked", shown)
+        self.assertNotIn("proof", shown)
+        self.p.command("/more")
+        self.assertIn("proof", self.out.getvalue())
+        self.p.command("/detail")
+        self.assertFalse(self.p.brief)
+        self.assertEqual(module["load_settings"]()["detail"], "full")
+
+    def test_choice_is_challenged_before_anything_is_built(self):
+        self.p.auto = False
+        self.p.claude = Mock()
+        self.p.claude.side_effect = lambda *a, **k: (
+            "CHOICE\nIssue 1" if self.p.claude.call_count == 1 else self.edit())
+        self.p.gpt.side_effect = ["DISAGREE: issue 2 is smaller", verdict()]
+        with patch("builtins.input", return_value="use issue 2"):
+            self.p.command("fix the easiest issue on the list")
+        self.assertTrue(self.p.claude.call_args_list[0][1]["choosing"])
+        self.assertIn("Issue 1", self.p.gpt.call_args_list[0][0][0])
+        second = self.p.claude.call_args_list[1][0][0]
+        self.assertIn("issue 2 is smaller", second)
+        self.assertIn("outranks you both): use issue 2", second)
+        self.assertIn("use issue 2", self.p.gpt.call_args_list[1][0][0])  # the reviewer is told
+        self.assertIn("Task finished", self.out.getvalue())
+
+    def test_stopping_at_the_choice_changes_nothing(self):
+        self.p.auto = False
+        self.p.claude = Mock(return_value="CHOICE\nIssue 1")
+        self.p.gpt.return_value = "AGREE"
+        with patch("builtins.input", return_value="s"):
+            self.p.command("fix the easiest issue")
+        self.assertEqual(self.p.claude.call_count, 1)
+        self.assertIsNone(self.p.state["base"])
+
+    def test_ask_is_read_only_and_shared_with_the_other_model_once(self):
+        self.p.gpt = Pair.gpt.__get__(self.p)
+        self.args.codex_bin, self.args.gpt_model, self.args.gpt_effort = "fake-codex", None, None
+        seen = []
+
+        def respond(cmd, prompt, on):
+            seen.append((cmd, prompt))
+            if cmd[0] == "fake-claude":
+                on(dict(type="result", result="claude because"))
+            else:
+                on(dict(type="item.completed", item=dict(type="agent_message", text="gpt because")))
+            return 0, ""
+        self.p.stream.side_effect = respond
+        self.p.command("/ask why that way?")
+        self.assertIn("Bash", seen[0][0][seen[0][0].index("--disallowedTools"):])
+        self.assertIn("The user asked Claude: why that way?", seen[1][1])
+        self.assertIn("claude because", seen[1][1])
+        self.p.command("/ask-claude and now?")
+        self.assertIn("gpt because", seen[2][1])
+        self.p.command("/ask claude again?")
+        self.assertNotIn("gpt because", seen[3][1])
+        self.p.gpt("fresh", isolated=True)
+        self.assertNotIn("and now?", seen[4][1])
+        self.p.command("/ask gpt you?")
+        self.assertIn("and now?", seen[5][1])
+        for bad in ("/ask", "/ask gpt", "/ask-claude"):
+            with self.assertRaises(module["PairError"]):
+                self.p.command(bad)
+
+    def test_builds_are_sandboxed_away_from_git_metadata(self):
+        self.p.stream.side_effect = lambda cmd, prompt, on: (
+            on(dict(type="result", result="ok")), (0, ""))[1]
+        self.p.claude("task")
+        cmd = self.p.stream.call_args[0][0]
+        box = json.loads(cmd[cmd.index("--settings") + 1])["sandbox"]
+        self.assertTrue(box["enabled"])
+        self.assertIn(str(Path(".git").resolve()), box["filesystem"]["denyWrite"])
+
+    def test_render_wraps_and_drops_markup(self):
+        shown = module["render"]("## Title\n- **bold** and `code` " + "word " * 40 +
+                                 "\n[issue](https://example.com/1)\x1b[2J\n```\nraw  text\n```")
+        self.assertTrue(shown.startswith("Title\n• bold and code word"))
+        self.assertTrue(all(len(line) <= 100 for line in shown.split("\n")))
+        self.assertIn("\n  word", shown)  # wrapped bullets line up
+        self.assertIn("raw  text", shown)
+        for gone in ("**", "`", "https://", "\x1b"):
+            self.assertNotIn(gone, shown)
+
+    def test_auto_permissions_never_widen_the_reviewer(self):
+        self.p.command("/permissions auto")
+        self.assertEqual(module["load_settings"]()["permissions"], "auto")
+        self.assertFalse(Pair(self.args).auto_allow)  # not without a terminal
+        self.p.ask = Mock(side_effect=AssertionError("asked"))
+
+        def gpt(command):
+            return self.p.answer_gpt("item/commandExecution/requestApproval",
+                                     dict(command=command))["decision"]
+        self.assertEqual(gpt("git push --force"), "decline")
+        self.assertEqual(gpt("gh issue view 1"), "accept")
+        self.p.ask = Mock(return_value="no")
+        self.p.answer_claude(dict(tool_name="Bash", input=dict(command="cat $X")))
+        self.p.ask.assert_called_once()  # Claude Code's checker was unsure, so the user decides
+        self.p.stream.side_effect = lambda cmd, prompt, on: (
+            on(dict(type="result", result="ok")), (0, ""))[1]
+        self.p.claude("task")
+        cmd = self.p.stream.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "auto")
+        self.assertIn("Bash(git push *)", cmd[cmd.index("--disallowedTools"):])
+        self.p.command("/permissions ask")
+        self.assertNotIn("permissions", module["load_settings"]())
+
+    def test_choices_are_recognised(self):
+        for task in ("Take the easiest defect in the example github list", "pick a bug and fix it",
+                     "fix the most important open issue in the tracker",
+                     "Fix the easiest CODE bug listed in BUGS.md"):
+            self.assertTrue(module["leaves_a_choice"](task), task)
+        for task in ("fix #43", "fix the easiest part of issue 43", "add a search box",
+                     "fix the bug in calc.py", "rename the list view", "pick a nicer colour"):
+            self.assertFalse(module["leaves_a_choice"](task), task)
+
+    def test_missing_linux_sandbox_means_asking(self):
+        with patch.object(sys, "platform", "linux"), patch.object(shutil, "which", return_value=None):
+            self.assertFalse(Pair.contained(dict(command="cat x")))
+
+    @unittest.skipUnless(sys.platform == "darwin", "depends on the macOS sandbox")
+    def test_only_sandboxed_commands_skip_the_question(self):
+        asked = self.p.ask = Mock(return_value="no")
+        reply = self.p.answer_claude(dict(tool_name="Bash", input=dict(command="for f in *; do cat $f; done")))
+        asked.assert_not_called()
+        guarded = reply["updatedInput"]["command"]
+        self.assertTrue(guarded.endswith("\nfor f in *; do cat $f; done"))
+        # Outside a sandbox the guard refuses to run the command.
+        run = subprocess.run(["sh", "-c", guarded], capture_output=True, text=True)
+        self.assertEqual((run.returncode, run.stdout), (126, ""))
+        for given in (dict(command="cat x", dangerouslyDisableSandbox=True),
+                      dict(command="cd ios; xcodebuild archive"), dict(command="x=1; gh issue close 1")):
+            asked.reset_mock()
+            self.p.answer_claude(dict(tool_name="Bash", input=given))
+            asked.assert_called_once()
+        asked.reset_mock()
+        self.p.answer_claude(dict(tool_name="SandboxNetworkAccess", input=dict(host="example.com")))
+        self.assertEqual(asked.call_args[0][1], "connect to example.com")
+
+    def test_gpt_rules_do_not_stretch(self):
+        matches = module["rule_matches"]
+        self.assertTrue(matches("gh issue view *", "gh issue view 12"))
+        for command in ("gh issue view 1; rm x", "gh issue view $(rm x)", "gh issue view 1 | sh",
+                        "gh issue viewer", "gh issue close 1", "gh issue view 1\nrm x"):
+            self.assertFalse(matches("gh issue view *", command), command)
+        self.assertFalse(matches("make", "make install"))
+        asks = self.p.ask = Mock(return_value="no")
+        self.p.answer_gpt("item/commandExecution/requestApproval",
+                          dict(command="gh issue list", cwd="/"))
+        asks.assert_called_once()
+        self.assertEqual(self.p.answer_gpt("item/fileChange/requestApproval", {}),
+                         {"decision": "decline"})
+        for bad in ("/allow gpt *", "/allow claude **", "/allow make x"):
+            with self.assertRaises(module["PairError"]):
+                self.p.command(bad)
+
     def test_cli_config_json_and_codex_only_review(self):
         cli = Path(".git/codex").resolve()
         cli.write_text("#!/bin/sh\necho '%s'\n" % json.dumps(
