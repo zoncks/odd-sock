@@ -76,7 +76,7 @@ Add `--json` to a one-off review to write a single report to stdout. Progress go
 
 ## Project checks and settings
 
-Pass `--check` once per build or test command. Odd Sock runs the commands in order from the repository root before each review. `/check` runs them on demand. A failure or timeout blocks approval. A check that changes the snapshot stops the review. Keep generated files in ignored paths. Commands run directly with quoted arguments and no shell expansion. Each gets 300 seconds by default.
+Pass `--check` once per build or test command. Odd Sock runs the commands in order from the repository root before each review. `/check` runs them on demand. A failure or timeout blocks approval. A check that changes the snapshot stops the review. Keep generated files in ignored paths. Claude may run the same commands, exactly as written, while it works. Commands containing `*` are left out of that permission. Commands run directly with quoted arguments and no shell expansion. Each gets 300 seconds by default.
 
 For reusable defaults, save a trusted JSON file and pass its path explicitly, for example `oddsock --config ~/.config/oddsock/search.json`.
 
@@ -90,9 +90,9 @@ For reusable defaults, save a trusted JSON file and pass its path explicitly, fo
 }
 ~~~
 
-You can also set `turns`, `settle`, `gpt_model`, `claude_model` and `claude_effort`. Command-line values override file defaults. Providing any `--check` replaces the entire configured list. Odd Sock never auto-loads a project's settings. Checks execute with your account's permissions, including during PR reviews. Use them only with trusted code. Keep secrets out of command arguments. Models receive the commands and outcomes. The terminal displays the tail of failed check output.
+You can also set `turns`, `settle`, `gpt_model`, `claude_model` and `claude_effort`. Command-line values override file defaults. Providing any `--check` replaces the entire configured list. Odd Sock never auto-loads a project's settings. Checks execute with your account's permissions, including during PR reviews. Use them only with trusted code. Models receive the commands, the outcomes and the last 3,000 bytes of output from a failed check, so keep secrets out of both. JSON reports and transcripts include that output too.
 
-Use `/usage` for session calls, elapsed model time, token counts and reported dollar cost per CLI. Missing costs show as unavailable. These are provider-reported estimates, not a bill. Cached tokens can be included in input totals. `/new` and checkout changes clear the counters.
+Use `/usage` for session calls, elapsed model time, token counts and reported dollar cost per CLI. Missing costs show as unavailable. These are provider-reported estimates, not a bill. Cached tokens can be included in input totals. `/new`, switching branches and rewriting history clear the counters.
 
 ## Checkpoints and rollback
 
@@ -102,13 +102,17 @@ Odd Sock records a task checkpoint before a build or fix. In watch mode it saves
 2. Read the list of files to add, change or remove. The restore covers the whole visible working tree, including new untracked files and your own edits since the checkpoint.
 3. Use `/rollback confirm` to apply that preview. A changed snapshot cancels the restore. Use `/rollback undo` and then `/rollback confirm` to reverse the last restore.
 
-Rollback uses a Git patch and leaves the staging area alone. It skips ignored files and rejects submodule changes and unresolved index conflicts. Checkpoints use Git tree objects and normal Git content filters. They are temporary. Starting fresh, moving HEAD or switching branches clears checkpoint references, and Git maintenance may prune unreferenced objects. Keep separate backups of important work.
+Rollback uses a Git patch and leaves the staging area alone. It skips ignored files and rejects submodule changes and unresolved index conflicts. Checkpoints use Git tree objects and normal Git content filters. They are temporary. Starting fresh, switching branches or rewriting history clears checkpoint references, and Git maintenance may prune unreferenced objects. Keep separate backups of important work.
 
 ## Reviews and interrupted runs
 
 Odd Sock checks the branch, HEAD commit and working files before accepting a review or asking Claude to apply fixes. If files change during a review, the result is discarded. Run `/review` again, or let watch mode review the newer edits once they settle. These checks do not lock the worktree. Wait for a running Claude command to finish before switching branches, or use a separate worktree.
 
-Switching branches or moving HEAD starts fresh sessions for both models and clears the previous task and suggestions. Watch mode starts watching the new checkout from its current state. The first run after upgrading from a version without branch information also starts fresh. Use `/new` to reset both sessions manually.
+New commits on the same branch keep the session, task, plan and checkpoints. Watch mode reviews committed edits too, including commits you pull. A commit during a review still discards that review, and watch mode tries again.
+
+Switching branches, moving a detached HEAD or rewriting history (amend, rebase or reset) starts fresh sessions for both models and clears the previous task and suggestions. Watch mode starts watching the new checkout from its current state. The first run after upgrading from a version without branch information also starts fresh. Use `/new` to reset both sessions manually.
+
+If Claude is refused permission for a command but still makes edits, the review goes ahead and the reviewer is told what was blocked. If it changes nothing, the run stops so you can allow the command.
 
 If Claude stops before changing any files, `/diff` and `/review` still refer to the previous task. If Claude leaves partial edits, they refer to the interrupted task. Odd Sock leaves your staging area intact.
 
@@ -119,7 +123,7 @@ For one-off tasks, the exit status tells you what happened.
 | 0 | Approved, no changes with passing checks, or plan saved. |
 | 1 | The run failed, stopped, ran out of rounds or the review became stale. |
 | 2 | Invalid command-line arguments. |
-| 3 | Claude reported a permission denial during a build. Check for partial edits before retrying. |
+| 3 | Claude was refused permission and changed nothing in that round. Edits from earlier rounds are kept. |
 
 ## Models and effort
 
@@ -134,7 +138,7 @@ You can run the doctor from any directory. It checks both CLIs' reported sign-in
 
 ## Local state
 
-Odd Sock keeps session IDs and transcripts in an `odd-sock` directory under the worktree's Git metadata. Use `git rev-parse --absolute-git-dir` to find it. The CLIs may keep their own histories. Reviews include changes to tracked files and untracked files Git would normally add, so keep local credentials and other private inputs in ignored paths. The reviewer runs in Codex's read-only sandbox, and Claude can edit your worktree and run permitted commands.
+Odd Sock keeps session IDs and transcripts in an `odd-sock` directory under the worktree's Git metadata. Use `git rev-parse --absolute-git-dir` to find it. The CLIs may keep their own histories. Reviews include changes to tracked files and untracked files Git would normally add, so keep local credentials and other private inputs out of the repo. Ignoring a file only keeps it out of the diff. Both models can still open ignored files such as `.env`, and what they read goes to their providers. The reviewer runs in Codex's read-only sandbox, and Claude can edit your worktree and run permitted commands.
 
 ## Tests
 

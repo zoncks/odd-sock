@@ -196,7 +196,115 @@ class SessionTests(unittest.TestCase):
         other.state.update(base=other.snapshot(), task="next")
         other.save()
         self.git("commit", "-qm", "new", "--allow-empty")
+        self.assertEqual(Pair(self.args).state["task"], "next")
+        self.git("commit", "-qm", "rewritten", "--allow-empty", "--amend")
         self.assertIsNone(Pair(self.args).state["base"])
+
+    def test_commit_keeps_session_plan_and_checkpoints(self):
+        self.edit()
+        tree = self.p.snapshot()
+        self.p.state.update(claude="C", gpt="G", base=self.p.head_tree(), task="task",
+                            plan=dict(task="t", steps=["s"], criteria=["c"], head=tree))
+        self.p.checkpoint("task", tree)
+        self.git("commit", "-qam", "approved work")
+        self.p.command("/review")
+        self.p.gpt.assert_called_once()
+        self.assertEqual((self.p.state["claude"], self.p.state["gpt"]), ("C", "G"))
+        self.assertEqual(self.p.state["checkpoints"], {"task": tree})
+        self.p.command("/plan")
+        self.assertIn("Use /build", self.out.getvalue())
+
+    def test_moving_a_detached_head_starts_fresh(self):
+        self.git("commit", "-qm", "second", "--allow-empty")
+        self.git("checkout", "-q", "HEAD~1")
+        self.p.sync_checkout()
+        self.p.state.update(task="old")
+        self.git("checkout", "-q", "main")
+        self.git("checkout", "-q", "--detach")
+        self.assertTrue(self.p.sync_checkout())
+        self.assertIsNone(self.p.state["task"])
+
+    def test_watch_reviews_edits_committed_before_they_settle(self):
+        def commit():
+            self.edit()
+            self.git("commit", "-qam", "quick")
+
+        self.watch([commit, None, None])
+        self.p.gpt.assert_called_once()
+        self.assertEqual(self.p.reviewed, self.p.head_tree())
+
+    def test_watch_retries_when_a_commit_interrupts_a_review(self):
+        def commit(*args, **kwargs):
+            self.git("commit", "-qam", "during review")
+            self.p.gpt.side_effect = None
+            return verdict()
+
+        self.p.gpt.side_effect = commit
+        self.watch([self.edit, None, None, None, None])
+        self.assertEqual(self.p.gpt.call_count, 2)
+        self.assertEqual(self.out.getvalue().count("✓ Approved"), 1)
+
+    def test_effort_uses_the_option_every_codex_version_accepts(self):
+        self.p.gpt = Pair.gpt.__get__(self.p)
+        self.args.codex_bin, self.args.gpt_model = "fake-codex", None
+        self.args.gpt_effort = "high"
+
+        def respond(cmd, prompt, on):
+            self.assertNotIn("--effort", cmd)
+            self.assertEqual(cmd[cmd.index("-c") + 1], 'model_reasoning_effort="high"')
+            on(dict(type="item.completed", item=dict(type="agent_message", text="ok")))
+            return 0, ""
+
+        self.p.stream.side_effect = respond
+        self.p.gpt("hello")
+
+    def test_denied_command_is_reported_to_the_reviewer(self):
+        def respond(cmd, prompt, on):
+            self.edit()
+            on(dict(type="result", result="done",
+                    permission_denials=[dict(tool_name="Bash",
+                                             tool_input=dict(command="pytest -q"))]))
+            return 0, ""
+
+        self.p.stream.side_effect = respond
+        self.assertTrue(self.p.build("task"))
+        self.assertIn("pytest -q", self.p.gpt.call_args[0][0])
+        self.p.command("/review")
+        self.assertNotIn("pytest -q", self.p.gpt.call_args[0][0])
+
+    def test_denied_fix_that_changes_nothing_is_not_a_dispute(self):
+        self.edit()
+        self.p.gpt.return_value = verdict(blocked=True)
+
+        def respond(cmd, prompt, on):
+            on(dict(type="result", result="blocked", permission_denials=[dict(tool_name="Edit")]))
+            return 0, ""
+
+        self.p.stream.side_effect = respond
+        with self.assertRaises(module["Blocked"]):
+            self.p.iterate(self.p.head_tree(), self.p.snapshot(), "task", "note")
+        self.p.gpt.assert_called_once()
+
+    def test_claude_may_run_checks_and_sees_why_they_failed(self):
+        self.args.check_timeout = 5
+        self.args.check = ["sh -c 'echo useful clue; exit 1'", "ls *"]
+        seen = []
+
+        def respond(cmd, prompt, on):
+            seen.append((cmd, prompt))
+            self.file.write_text("fix %d" % len(seen))
+            on(dict(type="result", result="fixed"))
+            return 0, ""
+
+        self.p.stream.side_effect = respond
+        self.p.rounds = 2
+        self.assertFalse(self.p.build("task"))
+        self.assertIn("Bash(%s)" % self.args.check[0], seen[0][0])
+        self.assertNotIn("Bash(ls *)", seen[0][0])
+        self.assertNotIn("useful clue\n", seen[0][1])
+        self.assertIn("(exit 1):\nuseful clue", seen[1][1])
+        self.p.command("/fix 1")
+        self.assertIn("(exit 1):\nuseful clue", seen[2][1])
 
     def test_clean_review_after_checkout_in_repl(self):
         self.p.state.update(base=self.p.snapshot(), task="old")
@@ -272,7 +380,7 @@ else:
     print(json.dumps(dict(type="result", result=mode, permission_denials=denied)))
 """)
         cli.chmod(0o755)
-        for mode, status in (("noop", 0), ("blocked", 3), ("partial", 3), ("error", 1),
+        for mode, status in (("noop", 0), ("blocked", 3), ("partial", 0), ("error", 1),
                              ("edit", 0), ("stale", 1)):
             with self.subTest(mode=mode):
                 result = subprocess.run([sys.executable, str(SCRIPT), "--claude-bin", str(cli),
@@ -280,7 +388,7 @@ else:
                                         capture_output=True, text=True, timeout=20,
                                         env=dict(os.environ, FAKE_MODE=mode))
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-                self.assertEqual("✓ Approved" in result.stdout, mode == "edit")
+                self.assertEqual("✓ Approved" in result.stdout, mode in ("edit", "partial"))
                 self.assertNotIn("Traceback", result.stderr)
 
 

@@ -161,7 +161,7 @@ class PairError(Exception):
 
 
 class Blocked(PairError):
-    """Claude reported a permission denial during a build."""
+    """Claude was refused permission and left the files unchanged."""
 
 
 class StaleReview(PairError):
@@ -211,6 +211,7 @@ class Pair:
         self.auto = args.auto
         self.last_review = None  # the latest review Claude has not been shown
         self.reviewed = None  # the exact tree ChatGPT last finished reviewing
+        self.denied = []  # commands Claude was refused, until a review has been told
         self.rounds = args.rounds
         self.preview = None
         self.root = self.git("rev-parse", "--show-toplevel", cwd=os.getcwd())
@@ -234,8 +235,10 @@ class Pair:
         except (OSError, ValueError):
             pass
         self.context = self.checkout()
-        if args.new or self.state.get("context") != self.context:
+        if args.new or not self.advanced(self.state.get("context"), self.context):
             self.reset()
+        self.state["context"] = self.context
+        self.save()
         stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
         self.transcript = os.path.join(self.dir, stamp + ".md")
 
@@ -257,6 +260,7 @@ class Pair:
     def reset(self):
         self.preview = None
         self.last_review = self.reviewed = None
+        self.denied = []
         self.state = {"claude": None, "gpt": None, "base": None, "task": None,
                       "improvements": [], "context": self.context}
         self.save()
@@ -269,13 +273,35 @@ class Pair:
                        if row.startswith("# branch."))
         return {"branch": headers["branch.head"], "commit": headers["branch.oid"]}
 
+    def advanced(self, old, new):
+        """True for the same commit, or new commits on top of it on the same branch.
+        Everything saved is tied to file contents, so committing work does not outdate it."""
+        if old == new:
+            return True
+        if not old or old["branch"] != new["branch"] or new["branch"] == "(detached)":
+            return False
+        if old["commit"] == "(initial)":
+            return True
+        try:
+            self.git("merge-base", "--is-ancestor", old["commit"], new["commit"])
+            return True
+        except PairError:  # rewritten, reset or unknown history
+            return False
+
     def sync_checkout(self):
+        """Returns True if the checkout changed enough to need fresh sessions."""
         current = self.checkout()
         if current == self.context:
             return False
+        forward = self.advanced(self.context, current)
         self.context = current
+        if forward:
+            self.state["context"] = current
+            self.save()
+            print(dim("New commits on %s. Keeping this session." % current["branch"]))
+            return False
         self.reset()
-        print(dim("Branch or HEAD changed. Starting fresh sessions."))
+        print(dim("Branch changed or history was rewritten. Starting fresh sessions."))
         return True
 
     def check_checkout(self):
@@ -429,8 +455,12 @@ class Pair:
         if talk:
             cmd += ["--disallowedTools"] + TALK_DENY
         else:
-            cmd += ["--permission-mode", "acceptEdits",
-                    "--allowedTools"] + ALLOW + self.args.allow + ["--disallowedTools"] + DENY
+            # The user already trusts these exact commands. A * would widen the rule, so skip it.
+            checks = [c for c in getattr(self.args, "check", []) if "*" not in c]
+            cmd += ["--permission-mode", "acceptEdits", "--allowedTools"] + ALLOW + [
+                "Bash(%s)" % c for c in checks] + self.args.allow + ["--disallowedTools"] + DENY
+            if checks:
+                prompt += "\n\nYou may run these checks, exactly as written:\n" + "\n".join(checks)
         if self.args.claude_model:
             cmd += ["--model", self.args.claude_model]
         if self.args.claude_effort:
@@ -467,16 +497,20 @@ class Pair:
         if code or out.get("is_error") or "result" not in out:
             raise PairError("Claude failed: %s" % (
                 out.get("result") or out.get("errors") or err or "exit %s" % code))
-        denied = out.get("permission_denials") or []
+        denied = sorted({str((d.get("tool_input") or {}).get("command") or d.get("tool_name"))
+                         for d in out.get("permission_denials") or []})
+        if not talk:
+            self.denied = denied
         if denied:
-            print(red("  Blocked by permissions: ") + ", ".join(sorted({
-                str((d.get("tool_input") or {}).get("command") or d.get("tool_name"))[:80]
-                for d in denied})))
+            print(red("  Blocked by permissions: ") + ", ".join(d[:80] for d in denied))
             print(dim('  Allow one with: oddsock --allow "Bash(the command *)"'))
         self.log("Claude", out["result"])
-        if denied and not talk:
-            raise Blocked("Claude reported blocked tools. Check any partial edits with /review.")
         return out["result"]
+
+    def check_blocked(self, before, after):
+        """No edits after a denial is a permissions problem, not a finished task or a dispute."""
+        if self.denied and before == after:
+            raise Blocked("Claude was blocked and changed nothing. Allow what it needs, then retry.")
 
     def gpt(self, prompt, schema=None, isolated=False):
         print("\n" + green("● ChatGPT"))
@@ -490,7 +524,9 @@ class Pair:
         if self.args.gpt_model:
             cmd += ["-m", self.args.gpt_model]
         if self.args.gpt_effort:
-            cmd += ["--effort", self.args.gpt_effort]
+            # Codex 0.179 has no exec --effort flag. The config key works there and in the 0.181
+            # preview, which only warns about it. json.dumps quotes the value as a TOML string.
+            cmd += ["-c", "model_reasoning_effort=" + json.dumps(self.args.gpt_effort)]
         if schema:
             cmd += ["--output-schema", schema]
         cmd += ["-"]
@@ -594,11 +630,13 @@ class Pair:
                     if isinstance(error, KeyboardInterrupt):
                         raise
                     status = "timed out"
+                tail = ""
                 if status != "exit 0":
-                    output.seek(max(0, output.tell() - 3000))
-                    print(output.read().decode(errors="replace").strip())
+                    output.seek(max(0, output.seek(0, os.SEEK_END) - 3000))
+                    tail = output.read().decode(errors="replace").strip()
+                    print(tail)
             result = dict(command=command, status=status, ok=status == "exit 0",
-                          seconds=round(time.monotonic() - start, 2))
+                          seconds=round(time.monotonic() - start, 2), output=tail)
             results.append(result)
             print((green if result["ok"] else red)("%s (%.2fs)" % (status, result["seconds"])))
             self.check_tree(head)
@@ -701,6 +739,10 @@ class Pair:
                        "transcripts or prior conversations.\n")
         if not independent and not dispute:
             prompt += "Builder's note:\n%s\n" % note
+        if self.denied:
+            prompt += ("Claude was refused permission for these, so treat anything that depends on "
+                       "them as unverified, and check that the work is complete:\n%s\n" %
+                       json.dumps(self.denied))
         if checks:
             prompt += "Local verification results:\n" + json.dumps(checks)
         if criteria:
@@ -734,15 +776,22 @@ class Pair:
         self.check_tree(head)
         self.state.update(review=r, improvements=r["improvements"], ideas_head=head)
         self.save()
-        self.last_review = text
+        self.last_review = self.briefing(text, checks)
         self.reviewed = head
+        self.denied = []
         print(text)
         if r["improvements"]:
             self.show_improvements()
         print(green("✓ Approved") if ok else red("✗ Changes requested"))
         self.log("ChatGPT review (%s)" % ("approved" if ok else "changes requested"),
                  text + "".join("\n- Improvement: " + i for i in r["improvements"]))
-        return dict(r, text=text)
+        return dict(r, text=self.last_review)
+
+    @staticmethod
+    def briefing(text, checks):
+        """A review for Claude, with the output it needs to fix a failed check."""
+        return text + "".join("\n\nOutput from %s (%s):\n%s" % (
+            c["command"], c["status"], c["output"]) for c in checks if c.get("output"))
 
     def show_improvements(self):
         if not self.state["improvements"]:
@@ -806,10 +855,13 @@ class Pair:
         msg = ("Address only these selected findings. Check each against the code, fix valid "
                "issues and explain disagreements with evidence.\n" +
                "\n".join("%d. %s" % (n, json.dumps(f)) for n, f in chosen))
+        msg = self.briefing(msg, report.get("checks", []))
         self.log("Selected fixes", msg)
         self.last_review = None
         note = self.claude(msg, expected=report["head"])
-        self.review(report["base"], self.current_tree(), report["task"], note, previous=report,
+        head = self.current_tree()
+        self.check_blocked(report["head"], head)
+        self.review(report["base"], head, report["task"], note, previous=report,
                     criteria=report.get("criteria", []))
 
     def status(self, findings=False):
@@ -859,9 +911,10 @@ class Pair:
                 pass
             raise
         head = self.current_tree()
-        if head == base and not criteria:
+        if head == base and (self.denied or not criteria):
             self.state.update(before)
             self.save()
+            self.check_blocked(base, head)
             print(dim("\nNo files changed, so there is nothing to review."))
             return all(c["ok"] for c in self.checks(head))
         self.last_review = None
@@ -913,7 +966,8 @@ class Pair:
                 self.checkpoint("task", head)
             note = self.claude(msg, expected=head)
             self.last_review = None
-            head = self.current_tree()
+            before, head = head, self.current_tree()
+            self.check_blocked(before, head)
         print(red("\nStill not agreed after %d reviews. Your call." % self.rounds))
         self.finish(base, head)
         return False
@@ -974,6 +1028,7 @@ class Pair:
                 self.notify("%s: %s" % (self.context["branch"], "approved" if ok else
                                         "ChatGPT found something"))
             except StaleReview as e:
+                seen = None  # a commit can end a review without changing files, so look again
                 print(red(str(e)))
                 self.notify("Review stopped because the checkout or files changed")
             except PairError as e:
