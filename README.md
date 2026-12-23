@@ -4,7 +4,7 @@ Claude Code builds and Codex reviews in one terminal. Claude can fix a finding o
 
 ## Setup
 
-Use a terminal on macOS or Linux with Git, Python 3, Claude Code, and the Codex CLI on your PATH. Sign in to both CLIs with your own accounts.
+Use a terminal on macOS or Linux with Git, Python 3, Claude Code on your PATH, and the Codex CLI. If `codex` is not on your PATH, Odd Sock uses the copy inside the ChatGPT Mac app. Sign in to both CLIs with your own accounts.
 
 - Install Claude Code and run `claude auth login`. [Claude Code setup](https://code.claude.com/docs/en/setup)
 - Install Codex and run `codex login`. [Codex CLI setup](https://learn.chatgpt.com/docs/cli)
@@ -92,7 +92,9 @@ For reusable defaults, save a trusted JSON file and pass its path explicitly, fo
 
 You can also set `turns`, `settle`, `gpt_model`, `claude_model` and `claude_effort`. Command-line values override file defaults. Providing any `--check` replaces the entire configured list. Odd Sock never auto-loads a project's settings. Checks execute with your account's permissions, including during PR reviews. Use them only with trusted code. Models receive the commands, the outcomes and the last 3,000 bytes of output from a failed check, so keep secrets out of both. JSON reports and transcripts include that output too.
 
-Use `/usage` for session calls, elapsed model time, token counts and reported dollar cost per CLI. Missing costs show as unavailable. These are provider-reported estimates, not a bill. Cached tokens can be included in input totals. `/new`, switching branches and rewriting history clear the counters.
+Use `/usage` to see the allowance left on both accounts, with reset times. `oddsock --usage` shows the same from any directory. Neither contacts a model. An interactive session also shows a one-line summary at the start and after anything that used a model. Claude's figures come from the text of Claude Code's own `/usage` command, and ChatGPT's come from the Codex app server. If either changes format or you use an API key, that account shows as unavailable.
+
+`/usage` then lists session calls, elapsed model time, token counts and reported dollar cost per CLI. Missing costs show as unavailable. These are provider-reported estimates, not a bill. Cached tokens can be included in input totals. `/new`, switching branches and rewriting history clear the counters.
 
 ## Checkpoints and rollback
 
@@ -127,7 +129,18 @@ For one-off tasks, the exit status tells you what happened.
 
 ## Models and effort
 
-Use `--claude-model` and `--gpt-model` with model names available to your accounts. Use `--claude-effort` and `--gpt-effort` with levels supported by the chosen models and installed CLI versions. Omit a flag to use that CLI's default or saved session setting. Use `--new` to start fresh after switching accounts.
+Change either model or its effort during a session, including at the prompt between reviews:
+
+~~~text
+/model               show the current settings
+/model gpt           pick from a numbered list
+/effort claude high  set it directly
+/effort gpt default  go back to the CLI default
+~~~
+
+Changes apply from the next message and are remembered for every project in `~/.config/odd-sock/settings.json`. Command-line flags and `--config` values override remembered choices. The ChatGPT list comes from your account through Codex. The Claude list holds the common aliases, and `/model claude` also accepts a full model name.
+
+Use `--claude-model` and `--gpt-model` with model names available to your accounts. Use `--claude-effort` and `--gpt-effort` with levels supported by the chosen models and installed CLI versions. Omit a flag to use your remembered choice, or that CLI's default. Use `--new` to start fresh after switching accounts.
 
 ~~~sh
 oddsock --doctor --claude-effort high --gpt-effort high

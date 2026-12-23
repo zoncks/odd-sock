@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,8 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(tmp.name)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   XDG_CONFIG_HOME=str(Path(tmp.name).resolve() / ".git" / "config-home"))
         environ = patch.dict(os.environ, env, clear=True)
         environ.start()
         self.addCleanup(environ.stop)
@@ -591,6 +593,76 @@ else:
             with self.assertRaises(module["PairError"]):
                 self.p.review_changes(pr="42")
 
+    def fake_accounts(self):
+        cli = Path(".git/accounts").resolve()
+        cli.write_text("""#!/usr/bin/env python3
+import json, sys
+if 'app-server' not in sys.argv:
+    print(json.dumps(dict(result='Current session: 4% used \u00b7 4m of 5h \u00b7 resets 1:40pm (Europe/London)\\n'
+                                 'Current week (all models): 95% used \u00b7 resets Dec 26 at 2am (Europe/London)')))
+    sys.exit()
+def efforts(*names):
+    return [dict(reasoningEffort=n) for n in names]
+for line in sys.stdin:
+    ask = json.loads(line)
+    if ask['method'] == 'initialize':
+        result = {}
+    elif ask['method'] == 'account/rateLimits/read':
+        print(json.dumps(dict(method='some/notification')), flush=True)
+        result = dict(rateLimits=dict(primary=dict(usedPercent=60, windowDurationMins=300, resetsAt=1800000000),
+                                      secondary=None, credits=dict(hasCredits=True, balance='12.5')))
+    elif ask['method'] == 'model/list':
+        result = dict(data=[
+            dict(model='big', isDefault=True, defaultReasoningEffort='low',
+                 supportedReasoningEfforts=efforts('low', 'high', 'ultra')),
+            dict(model='small', supportedReasoningEfforts=efforts('low', 'high'))])
+    else:
+        continue
+    print(json.dumps(dict(id=ask['id'], result=result)), flush=True)
+""", encoding="utf-8")
+        cli.chmod(0o755)
+        return str(cli)
+
+    def test_usage_mode_shows_allowance_left_on_both_accounts(self):
+        cli = self.fake_accounts()
+        cmd = [sys.executable, str(SCRIPT), "--usage", "--claude-bin", cli, "--codex-bin"]
+        result = subprocess.run(cmd + [cli], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for text in ("96% left", "5% left", "resets Dec 26 at 2am", "40% left", "credits: 12.50"):
+            self.assertIn(text, result.stdout)
+        false = shutil.which("false")
+        result = subprocess.run(cmd + [false], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("96% left", result.stdout)
+        self.assertIn("Allowance unavailable", result.stdout)
+
+    def test_model_and_effort_changes_apply_now_and_are_remembered(self):
+        self.args.codex_bin = self.fake_accounts()
+        self.args.gpt_model = self.args.gpt_effort = None
+        self.p.command("/effort")
+        self.assertIn("model default (big) · effort default (low)", self.out.getvalue())
+        self.p.command("/effort gpt ultra")
+        self.p.command("/effort claude high")
+        self.p.command("/model claude opus")
+        with patch("builtins.input", return_value="2"):
+            self.p.command("/model gpt")
+        self.assertEqual(self.args.gpt_model, "small")
+        self.assertIsNone(self.args.gpt_effort)  # small has no ultra
+        for bad in ("/effort gpt ultra", "/effort claude silly", "/model gpt nope",
+                    "/model claude --bad", "/model nobody x"):
+            with self.subTest(bad=bad), self.assertRaises(module["PairError"]):
+                self.p.command(bad)
+        self.assertEqual(module["load_settings"](),
+                         dict(claude_effort="high", claude_model="opus", gpt_model="small"))
+        self.p.stream.side_effect = lambda cmd, prompt, on: (
+            on(dict(type="result", result="ok")), (0, ""))[1]
+        self.p.claude("task")
+        cmd = self.p.stream.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("--model") + 1], "opus")
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+        self.p.command("/effort claude default")
+        self.assertNotIn("claude_effort", module["load_settings"]())
+
     def test_cli_config_json_and_codex_only_review(self):
         cli = Path(".git/codex").resolve()
         cli.write_text("#!/bin/sh\necho '%s'\n" % json.dumps(
@@ -634,6 +706,8 @@ else:
         cli.write_text("""#!/usr/bin/env python3
 import sys, json
 from pathlib import Path
+if 'app-server' in sys.argv or '/usage' in sys.argv:
+    sys.exit(1)
 prompt = sys.stdin.read()
 if sys.argv[1] == 'exec':
     assert '--ephemeral' in sys.argv

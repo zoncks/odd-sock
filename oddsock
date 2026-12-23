@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 try:
@@ -40,7 +41,7 @@ Plan and build
 Review and verify
   /watch           Review edits after they settle. With /auto on Claude fixes issues
   /status          Show task, review freshness, transcript and settings
-  /usage           Show session calls, token counts and reported cost
+  /usage           Show allowance left on both accounts, then this session's calls and tokens
   /findings        Read the last review without spending a model call
   /fix <ids>       Address findings (1,3 or all), then review the original scope once
   /where           Show the worktree details both models are given
@@ -49,6 +50,10 @@ Review and verify
   /review [ref]    Review this task, HEAD for uncommitted, or changes since a branch fork
   /pr <number>     Review a clean local checkout of a GitHub pull request
   /check           Run configured local build and test commands
+
+Models
+  /model [who] [name]    Show or change a model: /model gpt, /model claude opus
+  /effort [who] [level]  Show or change effort: /effort claude high. "default" clears it
 
 Worktree and session
   /checkpoint      Save the current worktree for rollback
@@ -203,6 +208,172 @@ def parse_result(raw, schema):
     if not matches(result, schema):
         raise PairError("ChatGPT's response was not in the expected format.")
     return result
+
+
+# ---- models, effort and allowance, all read without a model call ----------
+CODEX_IN_APP = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+CLAUDE_MODELS = ["fable", "opus", "sonnet", "haiku"]
+CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+WHO = {"claude": "claude", "gpt": "gpt", "chatgpt": "gpt", "codex": "gpt"}
+LABEL = {"claude": "Claude", "gpt": "ChatGPT"}
+SAVED = ("claude_model", "claude_effort", "gpt_model", "gpt_effort")
+
+
+def settings_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "odd-sock", "settings.json")
+
+
+def load_settings():
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if k in SAVED and isinstance(v, str) and v.strip()}
+
+
+def save_settings(changes):
+    """Remember choices for every project. None goes back to the CLI default."""
+    data = {k: v for k, v in dict(load_settings(), **changes).items() if v}
+    path = settings_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(path + ".tmp", path)
+
+
+def codex_query(codex_bin, method, params=None, timeout=10):
+    """Ask Codex's local app server one question. Returns None if it cannot answer."""
+    try:
+        p = subprocess.Popen([codex_bin, "app-server"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             universal_newlines=True, bufsize=1, start_new_session=True)
+    except OSError:
+        return None
+
+    def stop():  # the whole group, since an npm install wraps the real binary
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    timer = threading.Timer(timeout, stop)
+    timer.daemon = True
+    timer.start()
+    try:
+        def send(**message):
+            p.stdin.write(json.dumps(message) + "\n")
+            p.stdin.flush()
+        send(id=0, method="initialize",
+             params={"clientInfo": {"name": "oddsock", "version": "1"}})
+        for line in p.stdout:
+            try:
+                reply = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(reply, dict) or "method" in reply:
+                continue
+            if reply.get("id") == 0:
+                if "result" not in reply:
+                    return None
+                send(method="initialized")
+                send(id=1, method=method, params=params)
+            elif reply.get("id") == 1:
+                return reply.get("result")
+    except OSError:  # it exited early
+        pass
+    finally:
+        timer.cancel()
+        stop()
+        p.wait()
+        p.stdout.close()
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+    return None
+
+
+def gpt_limits(codex_bin):
+    """[(window, percent left, reset time)] and the credit balance, or None."""
+    result = codex_query(codex_bin, "account/rateLimits/read")
+    try:
+        limits, rows = result["rateLimits"], []
+        for window in (limits.get("primary"), limits.get("secondary")):
+            if not window:
+                continue
+            mins = window.get("windowDurationMins")
+            name = ("week" if mins == 10080 else "%dh" % (mins // 60) if mins and mins >= 60
+                    else "%dm" % mins if mins else "limit")
+            at = window.get("resetsAt")
+            at = datetime.datetime.fromtimestamp(at).strftime("%a %d %b, %H:%M") if at else ""
+            rows.append((name, max(0, 100 - round(window["usedPercent"])), at))
+        credits = limits.get("credits") or {}
+        balance = float(credits.get("balance") or 0) if credits.get("hasCredits") else None
+        return (rows, balance) if rows else None
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError):
+        return None
+
+
+def claude_limits(claude_bin):
+    """The same, from Claude Code's own /usage command. It is text, so parse it loosely."""
+    try:
+        r = subprocess.run([claude_bin, "-p", "--output-format", "json",
+                            "--no-session-persistence", "--strict-mcp-config", "/usage"],
+                           cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=20)
+        text = json.loads(r.stdout)["result"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+    rows = []
+    for name, used, rest in re.findall(r"(?m)^Current ([^:\n]+): (\d+)% used(.*)$", str(text)):
+        name = {"session": "5h", "week (all models)": "week"}.get(name, name)
+        reset = re.search(r"resets (.+?)(?: \([^)]*\))?$", rest)
+        rows.append((name, max(0, 100 - int(used)), reset.group(1) if reset else ""))
+    return (rows, None) if rows else None
+
+
+def allowance(args):
+    """Both accounts at once, since each takes a second or two."""
+    out = {}
+    jobs = [threading.Thread(target=lambda: out.update(claude=claude_limits(args.claude_bin))),
+            threading.Thread(target=lambda: out.update(gpt=gpt_limits(args.codex_bin)))]
+    for job in jobs:
+        job.daemon = True
+        job.start()
+    for job in jobs:
+        job.join()
+    return out
+
+
+def show_allowance(args, brief=False):
+    limits, parts = allowance(args), []
+
+    def left(percent):
+        text = "%d%%" % percent
+        return red(text) if percent <= 10 else text
+    for who in ("claude", "gpt"):
+        found = limits.get(who)
+        name = (orange if who == "claude" else green)(LABEL[who])
+        if brief:
+            parts.append("%s %s" % (name, " · ".join(
+                "%s %s" % (window, left(p)) for window, p, _ in found[0])
+                if found else dim("unavailable")))
+            continue
+        print(name)
+        if not found:
+            print("  Allowance unavailable. It needs a subscription sign-in; try oddsock --doctor.")
+            continue
+        for window, percent, at in found[0]:
+            bar = "█" * round(percent / 5) + "░" * (20 - round(percent / 5))
+            print("  %-5s %s %s left, %d%% used%s" % (
+                window, bar, left(percent), 100 - percent, dim("  resets " + at) if at else ""))
+        if found[1] is not None:
+            print("  Extra credits: %.2f" % found[1])
+    if brief:
+        print(dim("Left  ") + "   ".join(parts))
 
 
 class Pair:
@@ -433,7 +604,83 @@ class Pair:
             metrics["seconds"] = metrics.get("seconds", 0) + time.monotonic() - start
             self.save()
 
+    def models(self):
+        """Codex's model list, fetched once. Empty if unavailable."""
+        if not getattr(self, "catalogue", None):
+            data = codex_query(self.args.codex_bin, "model/list", {}) or {}
+            self.catalogue = [m for m in data.get("data") or []
+                              if isinstance(m, dict) and m.get("model") and not m.get("hidden")]
+        return self.catalogue
+
+    def gpt_entry(self):
+        """The catalogue entry for the chosen model, or the one Codex uses by default."""
+        chosen = self.args.gpt_model
+        return next((m for m in self.models()
+                     if (m["model"] == chosen if chosen else m.get("isDefault"))), {})
+
+    def choices(self, who, kind):
+        if who == "claude":
+            return CLAUDE_MODELS if kind == "model" else CLAUDE_EFFORTS
+        if kind == "model":
+            return [m["model"] for m in self.models()]
+        return [e["reasoningEffort"] for e in self.gpt_entry().get("supportedReasoningEfforts") or []]
+
+    def describe(self, who):
+        model = getattr(self.args, who + "_model")
+        effort = getattr(self.args, who + "_effort")
+        entry = self.gpt_entry() if who == "gpt" and not (model and effort) else {}
+
+        def default(key):
+            return "default (%s)" % entry[key] if entry.get(key) else "default"
+        return "model %s · effort %s" % (model or default("model"),
+                                         effort or default("defaultReasoningEffort"))
+
+    def show_settings(self):
+        for who in ("claude", "gpt"):
+            print("%-8s %s" % (LABEL[who], self.describe(who)))
+
+    def tune(self, kind, rest):
+        """/model and /effort. Changes apply from the next message and are remembered."""
+        words = rest.split()
+        if not words:
+            self.show_settings()
+            print(dim("Change with /%s claude or /%s gpt" % (kind, kind)))
+            return
+        who = WHO.get(words[0].lower())
+        if not who or len(words) > 2:
+            raise PairError("Use /%s claude or /%s gpt, then a choice." % (kind, kind))
+        options = self.choices(who, kind)
+        if len(words) == 2:
+            pick = words[1]
+        else:
+            print("%s  %s" % (LABEL[who], self.describe(who)))
+            for n, option in enumerate(options, 1):
+                print("  %d. %s" % (n, option))
+            pick = input(dim("Number or name, default, or Enter to keep > ")).strip()
+            if not pick:
+                return
+        if pick.isdigit() and 1 <= int(pick) <= len(options):
+            pick = options[int(pick) - 1]
+        if pick == "default":
+            pick = None
+        elif pick not in options and (kind == "effort" or who == "gpt") and options:
+            raise PairError("Choose from: " + ", ".join(options))
+        elif pick.startswith("-") or len(pick.split()) != 1:
+            raise PairError("That is not a %s name." % kind)
+        changes = {"%s_%s" % (who, kind): pick}
+        setattr(self.args, "%s_%s" % (who, kind), pick)
+        if who == "gpt" and kind == "model" and self.args.gpt_effort:
+            levels = self.choices("gpt", "effort")
+            if levels and self.args.gpt_effort not in levels:
+                print("This model has no %s effort, so effort is back to default."
+                      % self.args.gpt_effort)
+                self.args.gpt_effort = changes["gpt_effort"] = None
+        save_settings(changes)
+        print("%s  %s" % (LABEL[who], self.describe(who)))
+
     def usage(self):
+        show_allowance(self.args)
+        print(dim("\nThis session"))
         usage = self.state.get("usage", {})
         if not usage:
             print("No model calls recorded in this session.")
@@ -939,7 +1186,7 @@ class Pair:
             if not self.auto:
                 while True:
                     steer = input(dim("\nEnter = respond · /diff · /findings · /status · /usage · "
-                                      "type to steer · s = stop > ")).strip()
+                                      "/model · /effort · type to steer · s = stop > ")).strip()
                     if not steer.startswith("/") or steer in ("/quit", "/q", "/exit"):
                         break
                     self.check_checkout()
@@ -947,6 +1194,12 @@ class Pair:
                         self.status(findings=steer == "/findings")
                     elif steer == "/usage":
                         self.usage()
+                    elif steer.split()[0] in ("/model", "/effort"):
+                        word, _, rest = steer.partition(" ")
+                        try:
+                            self.tune(word[1:], rest)
+                        except PairError as e:
+                            print(red(str(e)))
                     elif steer == "/diff":
                         subprocess.run(["git", "diff", base, head], cwd=self.root)
                     else:
@@ -1095,6 +1348,8 @@ class Pair:
             self.status(findings=word == "/findings")
         elif word == "/usage":
             self.usage()
+        elif word in ("/model", "/effort"):
+            self.tune(word[1:], rest)
         elif word == "/fix":
             if rest:
                 self.fix(rest)
@@ -1150,15 +1405,23 @@ class Pair:
         branch = self.git("branch", "--show-current") or "detached"
         print("%s builds, %s reviews  %s" % (orange("Claude"), green("ChatGPT"),
               dim("%s (%s)" % (os.path.basename(self.root), branch))))
-        print(dim("Type a task · /plan · /review · /status · /help" + (
+        print(dim("Type a task · /plan · /review · /model · /effort · /usage · /help" + (
             " Carrying on from last time; /new starts fresh." if self.state["claude"] else "")))
         print(dim("%s · %d rounds · %s · %d checks" % (
             "auto" if self.auto else "interactive", self.rounds,
             "independent reviews" if self.args.independent else "paired reviews",
             len(self.args.check))))
         pending = "/watch" if self.args.watch else None
+        live = sys.stdin.isatty() and sys.stdout.isatty()
+        if live:
+            self.show_settings()
+        shown = None
         while True:
             try:
+                calls = sum(m["calls"] for m in self.state.get("usage", {}).values())
+                if live and calls != shown:  # at the start, and after anything that used some
+                    shown = calls
+                    show_allowance(self.args, brief=True)
                 line, pending = pending or input("\noddsock> ").strip(), None
                 if line and not self.command(line):
                     return
@@ -1189,7 +1452,7 @@ def check_sign_in(args):
             continue
         if result.returncode != 0:
             print(red("%s did not confirm sign-in. Use %s." % (
-                name, "claude auth login" if name == "Claude" else "codex login")))
+                name, "claude auth login" if name == "Claude" else shlex.quote(args.codex_bin) + " login")))
             all_ready = False
             continue
 
@@ -1238,10 +1501,11 @@ def configure(ap, args):
                     claude_effort=None, gpt_effort=None)
     if not isinstance(config, dict) or set(config) - set(defaults):
         ap.error("Config must be an object using only: " + ", ".join(defaults))
+    saved = load_settings()  # choices made with /model and /effort
     for name, default in defaults.items():
         value = getattr(args, name)
         if value is None:
-            value = config.get(name, default)
+            value = config.get(name, saved.get(name, default))
         if default is None:
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 ap.error("Expected text for " + name)
@@ -1279,6 +1543,7 @@ def main():
     ap.add_argument("--allow", action="append", default=[], metavar="RULE",
                     help='extra Claude permission, e.g. "Bash(make *)"; repeatable')
     ap.add_argument("--doctor", action="store_true", help="check local CLI sign-ins and display requested options")
+    ap.add_argument("--usage", action="store_true", help="show allowance left on both accounts and exit")
     ap.add_argument("--claude-model", help="model to pass to Claude Code")
     ap.add_argument("--gpt-model", help="model to pass to Codex")
     ap.add_argument("--claude-effort", help="reasoning effort to pass to Claude Code")
@@ -1286,13 +1551,15 @@ def main():
     ap.add_argument("--claude-bin", default="claude", help=argparse.SUPPRESS)
     ap.add_argument("--codex-bin", default="codex", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if args.codex_bin == "codex" and not shutil.which("codex") and os.access(CODEX_IN_APP, os.X_OK):
+        args.codex_bin = CODEX_IN_APP  # the ChatGPT app ships the CLI without adding it to PATH
     configure(ap, args)
     review = args.review or args.base is not None or args.pr is not None
     if args.base is not None and (args.pr is not None or not args.base.strip()):
         ap.error("--base needs one ref and cannot be combined with --pr")
-    if sum((review, args.plan, args.watch, args.doctor)) > 1:
-        ap.error("Choose only one of review, plan, watch or doctor mode")
-    if args.task and (review or args.doctor or args.watch):
+    if sum((review, args.plan, args.watch, args.doctor, args.usage)) > 1:
+        ap.error("Choose only one of review, plan, watch, doctor or usage mode")
+    if args.task and (review or args.doctor or args.watch or args.usage):
         ap.error("This mode does not accept a build task")
     if args.plan and not args.task:
         ap.error("--plan needs a task")
@@ -1308,6 +1575,9 @@ def main():
         sys.exit("Can't find git. Install Git and add it to PATH.")
     if not (review or args.plan) and os.environ.get("ANTHROPIC_API_KEY"):
         print(red("ANTHROPIC_API_KEY is set. This may route Claude usage through API billing."))
+    if args.usage:
+        show_allowance(args)
+        return
     if args.doctor:
         sys.exit(0 if check_sign_in(args) else 1)
     try:
