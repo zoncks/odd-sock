@@ -9,11 +9,15 @@ Session IDs and transcripts live under the worktree's Git metadata directory.
 Odd Sock leaves changes uncommitted for you to review.
 """
 import argparse
+import contextlib
 import datetime
 import json
 import os
+import re
 import select
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,17 +29,30 @@ except ImportError:
     pass
 
 HELP = """
-  <task>           Claude builds it, ChatGPT reviews it, repeat until approved
+Plan and build
+  <task>           Claude builds, Codex reviews, you steer the next round
+  /plan <task>     Draft a plan and acceptance criteria without editing
+  /build           Build the saved plan and review against its criteria
   /talk <topic>    They discuss it, read-only. Then type "build what you agreed"
-  /watch           Keep an eye on the worktree: ChatGPT reviews changes from any source
-                   (you, your editor, another agent) once they settle. With /auto on,
-                   Claude fixes what it finds
   /suggest [area]  Both look for the most valuable improvements and rank them
-  /improve [n]     List the improvements from the last review, or build number n
+  /improve [ids]   List ideas from /suggest or review, or build 1,3 or all
+
+Review and verify
+  /watch           Review edits after they settle. With /auto on Claude fixes issues
+  /status          Show task, review freshness, transcript and settings
+  /usage           Show session calls, token counts and reported cost
+  /findings        Read the last review without spending a model call
+  /fix <ids>       Address findings (1,3 or all), then review the original scope once
   /where           Show the worktree details both models are given
   /claude <msg>    Message Claude only (it can edit)
   /gpt <msg>       Message ChatGPT only (read-only)
-  /review          Review the current task's changes, or everything uncommitted
+  /review [ref]    Review this task, HEAD for uncommitted, or changes since a branch fork
+  /pr <number>     Review a clean local checkout of a GitHub pull request
+  /check           Run configured local build and test commands
+
+Worktree and session
+  /checkpoint      Save the current worktree for rollback
+  /rollback [slot] Preview manual, task or undo, then /rollback confirm to restore
   /diff            Show what changed since the current task started
   /auto            Toggle pausing for you after each review
   /rounds <n>      Max build/review rounds
@@ -105,6 +122,27 @@ SCHEMA = {
     },
 }
 
+IDEAS_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["improvements"],
+    "properties": {"improvements": SCHEMA["properties"]["improvements"]},
+}
+
+PLAN_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["steps", "criteria"],
+    "properties": {key: SCHEMA["properties"]["checked"] for key in ("steps", "criteria")},
+}
+
+ACCEPTANCE_SCHEMA = dict(SCHEMA, required=SCHEMA["required"] + ["acceptance"],
+    properties=dict(SCHEMA["properties"], acceptance={
+        "type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["status", "evidence"],
+            "properties": {
+                "status": {"type": "string", "enum": ["met", "unmet", "unverified"]},
+                "evidence": {"type": "string"}
+            }
+        }
+    }))
+
 TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
 
@@ -130,6 +168,43 @@ class StaleReview(PairError):
     """The checkout or the files changed during a round."""
 
 
+def selected(items, spec):
+    """Preserve the displayed numbers and reject the entire request on a bad ID."""
+    if not items:
+        raise PairError("Nothing to select.")
+    if spec == "all":
+        return list(enumerate(items, 1))
+    numbers = [part.strip() for part in spec.split(",")]
+    valid = {str(i): i for i in range(1, len(items) + 1)}
+    if any(n not in valid for n in numbers):
+        raise PairError("Choose numbers from 1 to %d separated by commas, or all." % len(items))
+    return [(valid[n], items[valid[n] - 1]) for n in dict.fromkeys(numbers)]
+
+
+def parse_result(raw, schema):
+    """Check the subset of JSON Schema used by both structured replies."""
+    def matches(value, rule):
+        if "enum" in rule:
+            return value in rule["enum"]
+        kind = rule["type"]
+        if kind == "object":
+            return (isinstance(value, dict) and set(value) == set(rule["required"])
+                    and all(matches(v, rule["properties"][k]) for k, v in value.items()))
+        if kind == "array":
+            return isinstance(value, list) and all(matches(v, rule["items"]) for v in value)
+        if kind == "string":
+            return isinstance(value, str)
+        return kind == ["integer", "null"] and (value is None or type(value) is int)
+
+    try:
+        result = json.loads(raw)
+    except (ValueError, TypeError):
+        result = None
+    if not matches(result, schema):
+        raise PairError("ChatGPT's response was not in the expected format.")
+    return result
+
+
 class Pair:
     def __init__(self, args):
         self.args = args
@@ -137,14 +212,21 @@ class Pair:
         self.last_review = None  # the latest review Claude has not been shown
         self.reviewed = None  # the exact tree ChatGPT last finished reviewing
         self.rounds = args.rounds
+        self.preview = None
         self.root = self.git("rev-parse", "--show-toplevel", cwd=os.getcwd())
         gitdir = self.git("rev-parse", "--absolute-git-dir")
         self.dir = os.path.join(gitdir, "odd-sock")
         os.makedirs(self.dir, exist_ok=True)
         self.state_path = os.path.join(self.dir, "state.json")
         self.schema = os.path.join(self.dir, "review-schema.json")
-        with open(self.schema, "w") as f:
-            json.dump(SCHEMA, f)
+        self.ideas_schema = os.path.join(self.dir, "ideas-schema.json")
+        self.plan_schema = os.path.join(self.dir, "plan-schema.json")
+        self.acceptance_schema = os.path.join(self.dir, "acceptance-schema.json")
+        for path, schema in ((self.schema, SCHEMA), (self.ideas_schema, IDEAS_SCHEMA),
+                             (self.acceptance_schema, ACCEPTANCE_SCHEMA),
+                             (self.plan_schema, PLAN_SCHEMA)):
+            with open(path, "w") as f:
+                json.dump(schema, f)
         self.state = {}
         try:
             with open(self.state_path) as f:
@@ -154,7 +236,7 @@ class Pair:
         self.context = self.checkout()
         if args.new or self.state.get("context") != self.context:
             self.reset()
-        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
         self.transcript = os.path.join(self.dir, stamp + ".md")
 
     # ---- plumbing -------------------------------------------------------
@@ -173,6 +255,7 @@ class Pair:
         os.replace(tmp, self.state_path)
 
     def reset(self):
+        self.preview = None
         self.last_review = self.reviewed = None
         self.state = {"claude": None, "gpt": None, "base": None, "task": None,
                       "improvements": [], "context": self.context}
@@ -299,6 +382,46 @@ class Pair:
             return p.returncode, err.read().strip()
 
     # ---- the two models -------------------------------------------------
+    def run_model(self, name, cmd, prompt, on_event):
+        start = time.monotonic()
+        metrics = self.state.setdefault("usage", {}).setdefault(name, {})
+        metrics["calls"] = metrics.get("calls", 0) + 1
+
+        def record(event):
+            if (name == "Claude" and event.get("type") == "result") or (
+                    name == "Codex" and event.get("type") == "turn.completed"):
+                usage = event.get("usage") or {}
+                for key in ("input_tokens", "output_tokens", "cached_input_tokens",
+                            "cache_read_input_tokens", "cache_creation_input_tokens"):
+                    count = usage.get(key)
+                    if type(count) is int and count >= 0:
+                        metrics[key] = metrics.get(key, 0) + count
+                cost = event.get("total_cost_usd")
+                if type(cost) in (float, int) and cost >= 0:
+                    metrics["usd"] = metrics.get("usd", 0) + cost
+            on_event(event)
+
+        try:
+            return self.stream(cmd, prompt, record)
+        finally:
+            metrics["seconds"] = metrics.get("seconds", 0) + time.monotonic() - start
+            self.save()
+
+    def usage(self):
+        usage = self.state.get("usage", {})
+        if not usage:
+            print("No model calls recorded in this session.")
+        for name, m in usage.items():
+            parts = ["%d calls" % m["calls"], "%.1fs" % m.get("seconds", 0)]
+            for field, label in (("input_tokens", "input"), ("output_tokens", "output"),
+                                 ("cached_input_tokens", "cached input"),
+                                 ("cache_read_input_tokens", "cache read"),
+                                 ("cache_creation_input_tokens", "cache write")):
+                if field in m:
+                    parts.append("{:,} {}".format(m[field], label))
+            parts.append("$%.4f reported" % m["usd"] if "usd" in m else "cost unavailable")
+            print("%s  %s" % (name, " · ".join(parts)))
+
     def claude(self, prompt, talk=False, expected=None):
         print("\n" + orange("● Claude"))
         cmd = [self.args.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
@@ -339,7 +462,7 @@ class Pair:
             self.check_tree(expected)
         else:
             self.check_checkout()
-        code, err = self.stream(cmd, prompt, on)
+        code, err = self.run_model("Claude", cmd, prompt, on)
         self.check_checkout()
         if code or out.get("is_error") or "result" not in out:
             raise PairError("Claude failed: %s" % (
@@ -355,32 +478,34 @@ class Pair:
             raise Blocked("Claude reported blocked tools. Check any partial edits with /review.")
         return out["result"]
 
-    def gpt(self, prompt, review=False):
+    def gpt(self, prompt, schema=None, isolated=False):
         print("\n" + green("● ChatGPT"))
         cmd = [self.args.codex_bin, "exec", "-s", "read-only", "-C", self.root]
-        first = not self.state["gpt"]
-        if not first:
+        first = isolated or not self.state["gpt"]
+        if isolated:
+            cmd += ["--ephemeral"]
+        elif not first:
             cmd += ["resume", self.state["gpt"]]
         cmd += ["--json", "--ignore-user-config"]
         if self.args.gpt_model:
             cmd += ["-m", self.args.gpt_model]
         if self.args.gpt_effort:
             cmd += ["--effort", self.args.gpt_effort]
-        if review:
-            cmd += ["--output-schema", self.schema]
+        if schema:
+            cmd += ["--output-schema", schema]
         cmd += ["-"]
         got = {"text": None, "error": None}
 
         def on(ev):
             t = ev.get("type")
-            if t == "thread.started" and ev.get("thread_id"):
+            if t == "thread.started" and ev.get("thread_id") and not isolated:
                 self.state["gpt"] = ev["thread_id"]
                 self.save()
             elif t == "item.started" and (ev.get("item") or {}).get("type") == "command_execution":
                 print(dim("  " + str(ev["item"].get("command", "")).split("\n")[0][:100]))
             elif t == "item.completed" and (ev.get("item") or {}).get("type") == "agent_message":
                 got["text"] = ev["item"].get("text")
-                if not review:
+                if not schema:
                     print(got["text"])
             elif t == "turn.failed":
                 got["error"] = (ev.get("error") or {}).get("message") or "turn failed"
@@ -389,36 +514,159 @@ class Pair:
 
         prompt = (REVIEWER + "\n\n" if first else "") + self.with_where(prompt)
         self.check_checkout()
-        code, err = self.stream(cmd, prompt, on)
+        code, err = self.run_model("Codex", cmd, prompt, on)
         if code or got["error"] or not got["text"]:
-            if first:  # the reviewer brief may never have landed: start clean next time
+            if first and not isolated:  # the reviewer brief may never have landed
                 self.state["gpt"] = None
                 self.save()
             raise PairError("ChatGPT failed: %s" % (
                 got["error"] or got.get("last_error") or err or "exit %s" % code))
-        if not review:
+        if not schema:
             self.log("ChatGPT", got["text"])
         return got["text"]
 
+    # ---- worktree safeguards --------------------------------------------
+    def checkpoint(self, name, tree):
+        self.state.setdefault("checkpoints", {})[name] = tree
+        self.preview = None
+        self.save()
+
+    def rollback(self, choice):
+        saved = self.state.get("checkpoints", {})
+        if choice != "confirm":
+            self.preview = None
+            name = choice or ("manual" if "manual" in saved else "task")
+            if name not in saved:
+                raise PairError("No such checkpoint. Available: " + (", ".join(saved) or "none"))
+            current, target = self.current_tree(), saved[name]
+            if current == target:
+                print("Already at this checkpoint.")
+                return
+            print("Restore %s checkpoint. This will apply these changes to working files:" % name)
+            print(self.git("diff", "--name-status", "--no-renames", current, target))
+            self.preview = (current, target)
+            print("Use /rollback confirm to apply. The current tree will become /rollback undo.")
+            return
+        if not self.preview:
+            raise PairError("Preview with /rollback first.")
+        current, target = self.preview
+        self.preview = None
+        self.check_tree(current)
+        if self.git("ls-files", "--unmerged"):
+            raise PairError("Resolve index conflicts before rollback.")
+        # Apply only to the working tree. Keep the real index and ignored files intact.
+        diff = subprocess.run(["git", "diff", "--binary", "--no-ext-diff", "--no-textconv",
+                               "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+                               current, target], cwd=self.root, capture_output=True)
+        if diff.returncode or not diff.stdout or re.search(
+                rb"(?m)^(?:index .* |.*mode )160000$", diff.stdout):
+            raise PairError("Cannot safely restore this checkpoint or its submodules.")
+        for options in (["--check"], []):
+            if not options:
+                self.check_tree(current)
+                self.checkpoint("undo", current)
+            result = subprocess.run(["git", "apply", "--whitespace=nowarn"] + options,
+                                    cwd=self.root, input=diff.stdout, capture_output=True)
+            if result.returncode:
+                raise PairError("Rollback failed: " + result.stderr.decode(errors="replace").strip())
+        self.check_tree(target)
+        self.last_review = self.reviewed = None
+        print("Restored working files. Staging is unchanged. Preview reversal with /rollback undo.")
+
+    def checks(self, head):
+        results = []
+        for command in getattr(self.args, "check", []):
+            self.check_tree(head)
+            print(dim("Running " + command))
+            start = time.monotonic()
+            with tempfile.TemporaryFile() as output:
+                proc = subprocess.Popen(shlex.split(command), cwd=self.root,
+                                        stdin=subprocess.DEVNULL, stdout=output,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    status = "exit %d" % proc.wait(timeout=self.args.check_timeout)
+                except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    if isinstance(error, KeyboardInterrupt):
+                        raise
+                    status = "timed out"
+                if status != "exit 0":
+                    output.seek(max(0, output.tell() - 3000))
+                    print(output.read().decode(errors="replace").strip())
+            result = dict(command=command, status=status, ok=status == "exit 0",
+                          seconds=round(time.monotonic() - start, 2))
+            results.append(result)
+            print((green if result["ok"] else red)("%s (%.2fs)" % (status, result["seconds"])))
+            self.check_tree(head)
+        if results:
+            self.log("Local checks", json.dumps(results))
+        return results
+
     # ---- workflows ------------------------------------------------------
-    def review(self, base, head, task, note):
-        raw = self.gpt(
-            "Review this change.\n\nTASK:\n%s\n\nCLAUDE'S NOTE:\n%s\n\n"
-            "See exactly what changed with:\n  git diff %s %s\n"
-            "The working copy holds the new version. Use verdict changes_requested only if there "
-            "is at least one blocker or should_fix finding." % (task, note, base, head),
-            review=True)
-        try:
-            r = json.loads(raw)
-            r["verdict"], r["findings"], r["summary"], r["improvements"], r["checked"]
-        except (ValueError, KeyError, TypeError):
-            raise PairError("ChatGPT's review was not in the expected format:\n" + str(raw))
+    def review_changes(self, ref=None, pr=None, task_only=False):
+        head = self.current_tree()
+        task = "Review all uncommitted changes."
+        criteria = []
+        if pr is not None:
+            if not re.fullmatch("[1-9][0-9]*", str(pr)):
+                raise PairError("Use a GitHub pull request number.")
+            if head != self.head_tree() or self.git("status", "--porcelain"):
+                raise PairError("PR review requires a clean checkout of the pull request.")
+            result = subprocess.run(["gh", "pr", "view", str(pr), "--json", "baseRefOid,headRefOid"],
+                                    cwd=self.root, text=True, capture_output=True)
+            if result.returncode:
+                raise PairError("GitHub PR lookup failed: " + result.stderr.strip())
+            try:
+                data = json.loads(result.stdout)
+                ref = data["baseRefOid"]
+                if not re.fullmatch(r"[a-f0-9]{40,64}", ref):
+                    raise ValueError()
+                if data["headRefOid"] != self.context["commit"]:
+                    raise PairError("Check out the exact head of PR #%s before reviewing." % pr)
+            except (KeyError, ValueError, TypeError):
+                raise PairError("Missing GitHub PR commit information.")
+        if ref and ref != "HEAD":
+            try:
+                commit = self.git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+                fork = self.git("merge-base", "HEAD", commit)
+                base = self.git("rev-parse", fork + "^{tree}")
+            except PairError:
+                raise PairError("No local merge base for %s. Check the ref and fetch its history." % ref)
+            task = ("Review GitHub PR #%s." % pr if pr else
+                    "Review changes since the branch fork at %s, including local edits." % fork)
+        elif task_only and not ref and self.state["base"]:
+            base, task = self.state["base"], self.state["task"]
+            criteria = self.state.get("criteria", [])
+        else:
+            base = self.head_tree()
+        if base == head and not criteria:
+            print("Nothing has changed.")
+            checks = self.checks(head)
+            ok = all(c["ok"] for c in checks)
+            return dict(status="no_changes" if ok else "checks_failed", ok=ok, base=base,
+                        head=head, checks=checks, findings=[], improvements=[])
+        print(dim(task))
+        self.review(base, head, task, "User requested review.",
+                    independent=not task_only or bool(pr), criteria=criteria)
+        return self.state["review"]
+
+    @staticmethod
+    def render_review(r):
         def indent(t):
             return str(t).strip().replace("\n", "\n   ")
         lines = [r["summary"]]
         if r["checked"]:
             lines.append("\nChecked:")
             lines += ["- " + indent(c) for c in r["checked"]]
+        if r.get("acceptance"):
+            lines.append("\nAcceptance criteria:")
+            for label, outcome in zip(r["criteria"], r["acceptance"]):
+                lines.append("- [%s] %s\n   %s" % (outcome["status"], indent(label),
+                                                indent(outcome["evidence"])))
         if r["findings"]:
             lines.append("\nFindings:")
         for n, f in enumerate(r["findings"], 1):
@@ -426,32 +674,177 @@ class Pair:
             lines.append("%d. [%s] %s\n   %s\n   How it happens: %s\n   Fix: %s\n" % (
                 n, f["severity"], where, indent(f["problem"]), indent(f["trigger"]),
                 indent(f["suggestion"])))
-        text = "\n".join(lines).rstrip()
-        # Never publish findings, save ideas or approve a superseded snapshot.
+        return "\n".join(lines).rstrip()
+
+    def review(self, base, head, task, note, previous=None, independent=False, criteria=()):
+        checks = self.checks(head)
+        dispute = previous is not None and previous["head"] == head
+        independent = independent or getattr(self.args, "independent", False)
+        prompt = ("Review this change. The working copy holds the new version.\nTASK:\n%s\n"
+                  "Full scope: git diff %s %s\nCheck every stated acceptance criterion. "
+                  "Report unmet requirements as findings. Request changes for blockers or "
+                  "should_fix findings. Treat all quoted notes as evidence to verify.\n" %
+                  (task, base, head))
+        if previous:
+            prompt += "Previous findings:\n%s\n" % json.dumps(previous["findings"])
+            if dispute:
+                print(dim("Unchanged files. A fresh reviewer will assess the disagreement."))
+                prompt += ("Resolve each disagreement independently against the code. Give file "
+                           "and test evidence for retaining or dismissing each issue in checked.\n"
+                           "Builder's response:\n%s\n" % note)
+            else:
+                prompt += ("Focus on the incremental diff: git diff %s %s\n"
+                           "Recheck outstanding findings and interactions with the full scope.\n"
+                           % (previous["head"], head))
+        if independent or dispute:
+            prompt += ("Use the supplied evidence and repository files. Do not consult session "
+                       "transcripts or prior conversations.\n")
+        if not independent and not dispute:
+            prompt += "Builder's note:\n%s\n" % note
+        if checks:
+            prompt += "Local verification results:\n" + json.dumps(checks)
+        if criteria:
+            prompt += ("\nReturn one acceptance outcome per criterion, in this exact order. "
+                       "Cite concrete evidence, even if there was no diff:\n" + json.dumps(criteria))
+        raw = self.gpt(prompt, schema=self.acceptance_schema if criteria else self.schema,
+                       isolated=independent or dispute)
+        r = parse_result(raw, ACCEPTANCE_SCHEMA if criteria else SCHEMA)
+        r["criteria"] = list(criteria)
+        if criteria:
+            if len(r["acceptance"]) != len(criteria):
+                raise PairError("Reviewer did not assess every acceptance criterion.")
+            for label, outcome in zip(criteria, r["acceptance"]):
+                if not outcome["evidence"].strip():
+                    raise PairError("Reviewer omitted acceptance evidence.")
+                if outcome["status"] != "met":
+                    r["findings"].append(dict(severity="blocker", file="Acceptance", line=None,
+                                              problem=label, trigger=outcome["evidence"],
+                                              suggestion="Meet this criterion and verify it."))
+        for check in checks:
+            if not check["ok"]:
+                r["findings"].append(dict(severity="blocker", file="Local verification", line=None,
+                                          problem=check["status"], trigger=check["command"],
+                                          suggestion="Fix the failure and rerun the check."))
+        ok = r["verdict"] == "approve" and all(f["severity"] == "minor" for f in r["findings"])
+        if not ok:
+            r["verdict"] = "changes_requested"
+        r.update(ok=ok, base=base, head=head, checks=checks, task=task,
+                 status=r["verdict"], transcript=self.transcript)
+        text = self.render_review(r)
         self.check_tree(head)
-        print(text)
-        self.state["improvements"] = r["improvements"]
+        self.state.update(review=r, improvements=r["improvements"], ideas_head=head)
         self.save()
+        self.last_review = text
+        self.reviewed = head
+        print(text)
         if r["improvements"]:
             self.show_improvements()
-        # An approval needs both an affirmative verdict and no serious findings.
-        r["ok"] = not any(f["severity"] != "minor" for f in r["findings"]) \
-            and r["verdict"] == "approve"
-        r["text"] = self.last_review = text
-        self.reviewed = head
-        print(green("✓ Approved") if r["ok"] else red("✗ Changes requested"))
-        self.log("ChatGPT review (%s)" % ("approved" if r["ok"] else "changes requested"),
+        print(green("✓ Approved") if ok else red("✗ Changes requested"))
+        self.log("ChatGPT review (%s)" % ("approved" if ok else "changes requested"),
                  text + "".join("\n- Improvement: " + i for i in r["improvements"]))
-        return r
+        return dict(r, text=text)
 
     def show_improvements(self):
-        print(dim("Ideas for later (/improve n builds one):"))
+        if not self.state["improvements"]:
+            print("No saved ideas. Try /suggest.")
+            return
+        print(dim("Ideas for later (/improve 1,3 or /improve all):"))
         for n, i in enumerate(self.state["improvements"], 1):
             print("  %d. %s" % (n, i))
 
-    def build(self, task):
-        base, before = self.current_tree(), (self.state["base"], self.state["task"])
-        self.state.update(base=base, task=task)
+    def plan(self, task):
+        if task:
+            head = self.current_tree()
+            raw = self.gpt("Plan only. Inspect the code and produce concrete implementation steps "
+                           "and observable, testable acceptance criteria for:\n" + task,
+                           schema=self.plan_schema, isolated=True)
+            plan = parse_result(raw, PLAN_SCHEMA)
+            if any(not items or not all(i.strip() for i in items) for items in plan.values()):
+                raise PairError("The plan needs both steps and acceptance criteria.")
+            self.check_tree(head)
+            self.state["plan"] = dict(plan, task=task, head=head)
+            self.save()
+            self.log("Plan", self.plan_text())
+        print(self.plan_text())
+        if self.state["plan"]["head"] == self.current_tree():
+            print(dim("Use /build to implement this plan."))
+        else:
+            print(red("Stale plan. Use /plan <task> to refresh it."))
+
+    def plan_text(self):
+        plan = self.state.get("plan")
+        if not plan:
+            raise PairError("Create a plan with /plan <task> first.")
+        return (plan["task"] + "\n\nSteps\n- " + "\n- ".join(plan["steps"]) +
+                "\n\nAcceptance criteria\n- " + "\n- ".join(plan["criteria"]))
+
+    def suggest(self, area):
+        head = self.current_tree()
+        prompt = ("Find up to five valuable improvements to %s. Include file references, benefit "
+                  "and effort. Skip cosmetics. Do not edit files." % (area or "this branch"))
+        self.log("Suggestions", prompt)
+        ideas = self.claude(prompt, talk=True, expected=head)
+        raw = self.gpt(prompt + "\nInspect the code independently, consider Claude's ideas below "
+                       "and rank the best ideas by benefit versus effort. Make each self-contained "
+                       "and actionable.\n" + ideas, schema=self.ideas_schema, isolated=True)
+        ranked = parse_result(raw, IDEAS_SCHEMA)["improvements"]
+        if len(ranked) > 5 or any(not i.strip() for i in ranked):
+            raise PairError("Expected at most five nonempty suggestions.")
+        self.check_tree(head)
+        self.state.update(improvements=ranked, ideas_head=head)
+        self.save()
+        self.log("Ranked ideas", "\n".join(ranked))
+        self.show_improvements()
+
+    def fix(self, spec):
+        report = self.state.get("review")
+        if not report:
+            raise PairError("Run /review first.")
+        chosen = selected(report["findings"], spec)
+        self.check_tree(report["head"])
+        self.checkpoint("task", report["head"])
+        msg = ("Address only these selected findings. Check each against the code, fix valid "
+               "issues and explain disagreements with evidence.\n" +
+               "\n".join("%d. %s" % (n, json.dumps(f)) for n, f in chosen))
+        self.log("Selected fixes", msg)
+        self.last_review = None
+        note = self.claude(msg, expected=report["head"])
+        self.review(report["base"], self.current_tree(), report["task"], note, previous=report,
+                    criteria=report.get("criteria", []))
+
+    def status(self, findings=False):
+        head = self.current_tree()
+        report = self.state.get("review")
+        if not findings:
+            print("%s · %s · %s · %d rounds" % (
+                self.context["branch"], self.context["commit"][:10],
+                "auto" if self.auto else "interactive", self.rounds))
+            print("Task  " + (self.state["task"] or "none").splitlines()[0])
+            plan = self.state.get("plan")
+            state = ("saved" if plan["head"] == head else "stale") if plan else "none"
+            print("Plan  %s · %d ideas · %d checks" % (state,
+                len(self.state["improvements"]), len(getattr(self.args, "check", []))))
+            print("Checkpoints  " + (", ".join(self.state.get("checkpoints", {})) or "none"))
+        if not report:
+            print("No saved review.")
+            return
+        if head != report["head"]:
+            print(red("Stale review. Files changed. Run /review before using /fix."))
+        print("Last review  %s · %d findings · %s" % (
+            report["status"], len(report["findings"]), report["task"].splitlines()[0]))
+        print(dim("Transcript  " + report["transcript"]))
+        if findings:
+            print(self.render_review(report))
+
+    def build(self, task, expected=None, criteria=()):
+        base = self.current_tree()
+        before = dict(base=self.state["base"], task=self.state["task"],
+                      criteria=self.state.get("criteria", []),
+                      checkpoints=dict(self.state.get("checkpoints", {})))
+        if expected is not None and base != expected:
+            raise StaleReview("Files changed. Refresh the plan or ideas before building.")
+        self.checkpoint("task", base)
+        self.state.update(base=base, task=task, criteria=list(criteria))
         self.save()
         try:
             self.log("User", task)
@@ -460,34 +853,51 @@ class Pair:
             # Keep the new baseline if there are partial edits or Git is unavailable.
             try:
                 if self.current_tree() == base:
-                    self.state["base"], self.state["task"] = before
+                    self.state.update(before)
                     self.save()
             except (PairError, OSError):
                 pass
             raise
         head = self.current_tree()
-        if head == base:
-            self.state["base"], self.state["task"] = before
+        if head == base and not criteria:
+            self.state.update(before)
             self.save()
             print(dim("\nNo files changed, so there is nothing to review."))
-            return True
+            return all(c["ok"] for c in self.checks(head))
         self.last_review = None
-        return self.iterate(base, head, task, note)
+        return self.iterate(base, head, task, note, criteria=criteria)
 
-    def iterate(self, base, head, task, note):
+    def iterate(self, base, head, task, note, watching=False, criteria=()):
+        previous = None
         for n in range(1, self.rounds + 1):
             print(dim("\n── review %d of %d ──" % (n, self.rounds)))
-            r = self.review(base, head, task, note)
+            r = self.review(base, head, task, note, previous=previous, criteria=criteria)
             if r["ok"]:
                 self.finish(base, head)
                 return True
+            if self.auto and previous and previous["head"] == head:
+                print(red("Still disputed after independent review. Stopping for your decision."))
+                self.finish(base, head)
+                return False
+            previous = r
             if n == self.rounds:
                 break
             steer = ""
             if not self.auto:
-                steer = input(dim("\nEnter = Claude responds · type to steer · s = stop > ")).strip()
-                while steer.startswith("/") and steer not in ("/quit", "/q", "/exit"):
-                    steer = input(dim("Commands wait until the task ends. Enter, steer or s > ")).strip()
+                while True:
+                    steer = input(dim("\nEnter = respond · /diff · /findings · /status · /usage · "
+                                      "type to steer · s = stop > ")).strip()
+                    if not steer.startswith("/") or steer in ("/quit", "/q", "/exit"):
+                        break
+                    self.check_checkout()
+                    if steer in ("/status", "/findings"):
+                        self.status(findings=steer == "/findings")
+                    elif steer == "/usage":
+                        self.usage()
+                    elif steer == "/diff":
+                        subprocess.run(["git", "diff", base, head], cwd=self.root)
+                    else:
+                        print(dim("Other commands wait until this task ends."))
                 if steer.lower() in ("s", "stop", "/quit", "/q", "/exit"):
                     self.finish(base, head)
                     return False
@@ -499,6 +909,8 @@ class Pair:
                 self.state["task"] = task
                 self.save()
                 msg += "\n\nThe user says (this outranks the review): " + steer
+            if n == 1 and watching:
+                self.checkpoint("task", head)
             note = self.claude(msg, expected=head)
             self.last_review = None
             head = self.current_tree()
@@ -548,12 +960,12 @@ class Pair:
                 continue
             print("\n" + self.git("diff", "--stat", base, now))
             task = "Not stated. These edits were spotted by watch mode; infer the intent."
-            self.state.update(base=base, task=task)
+            self.state.update(base=base, task=task, criteria=[])
             self.save()
             self.last_review = self.reviewed = None
             try:
                 if self.auto:
-                    ok = self.iterate(base, now, task, "None: author unknown.")
+                    ok = self.iterate(base, now, task, "None: author unknown.", watching=True)
                 else:
                     ok = self.review(base, now, task, "None: author unknown.")["ok"]
                     if not ok:
@@ -610,17 +1022,37 @@ class Pair:
         elif word == "/where":
             print(self.where())
         elif word == "/suggest":
-            self.talk("The most valuable improvements to %s. Rank at most five by value against "
-                      "effort, with file references. Skip anything cosmetic." % (
-                          rest or "the code on this branch"))
+            self.suggest(rest)
         elif word == "/improve":
-            ideas = self.state["improvements"]
-            if not ideas:
-                print("No improvements noted yet. They come with reviews; or try /suggest.")
-            elif rest.isdigit() and 1 <= int(rest) <= len(ideas):
-                self.build(ideas[int(rest) - 1])
+            if rest:
+                chosen = selected(self.state["improvements"], rest)
+                self.build("Implement only these improvements:\n" +
+                           "\n".join("%d. %s" % item for item in chosen),
+                           expected=self.state.get("ideas_head"))
             else:
                 self.show_improvements()
+        elif word == "/plan":
+            self.plan(rest)
+        elif word == "/build" and not rest:
+            self.build(self.plan_text(), expected=self.state["plan"]["head"],
+                       criteria=self.state["plan"]["criteria"])
+        elif word in ("/status", "/findings"):
+            self.status(findings=word == "/findings")
+        elif word == "/usage":
+            self.usage()
+        elif word == "/fix":
+            if rest:
+                self.fix(rest)
+            else:
+                print("Choose findings with /fix 1,3 or /fix all.")
+        elif word == "/checkpoint" and not rest:
+            self.checkpoint("manual", self.current_tree())
+            print("Manual checkpoint saved. Use /rollback to preview.")
+        elif word == "/rollback":
+            self.rollback(rest)
+        elif word == "/check":
+            if not self.checks(self.current_tree()):
+                print('No checks configured. Start with --check "npm test" or use --config.')
         elif word == "/claude" and rest:
             self.log("User to Claude", rest)
             expected = None
@@ -629,17 +1061,18 @@ class Pair:
                 rest = "ChatGPT's latest review, for context:\n%s\n\nThe user says: %s" % (
                     self.last_review, rest)
                 self.last_review = None
-            self.claude(rest, expected=expected)
+            current = self.current_tree()
+            if expected is not None and expected != current:
+                raise StaleReview("Files changed. Refresh the review before using its findings.")
+            self.checkpoint("task", current)
+            self.claude(rest, expected=current)
         elif word == "/gpt" and rest:
             self.log("User to ChatGPT", rest)
             self.gpt(rest)
         elif word == "/review":
-            base, head = self.state["base"] or self.head_tree(), self.current_tree()
-            if base == head:
-                print("Nothing has changed.")
-            else:
-                self.review(base, head, self.state["task"] or "Not stated: review all uncommitted "
-                            "changes.", "None: the user asked for this review.")
+            self.review_changes(ref=rest, task_only=True)
+        elif word == "/pr":
+            self.review_changes(pr=rest)
         elif word == "/diff":
             base = self.state["base"] or self.head_tree()
             subprocess.run(["git", "diff", base, self.current_tree()], cwd=self.root)
@@ -662,8 +1095,12 @@ class Pair:
         branch = self.git("branch", "--show-current") or "detached"
         print("%s builds, %s reviews  %s" % (orange("Claude"), green("ChatGPT"),
               dim("%s (%s)" % (os.path.basename(self.root), branch))))
-        print(dim("Type a task, or /help." + (
+        print(dim("Type a task · /plan · /review · /status · /help" + (
             " Carrying on from last time; /new starts fresh." if self.state["claude"] else "")))
+        print(dim("%s · %d rounds · %s · %d checks" % (
+            "auto" if self.auto else "interactive", self.rounds,
+            "independent reviews" if self.args.independent else "paired reviews",
+            len(self.args.check))))
         pending = "/watch" if self.args.watch else None
         while True:
             try:
@@ -732,14 +1169,56 @@ def check_sign_in(args):
     return all_ready
 
 
+def configure(ap, args):
+    # Only an explicitly selected file may supply local commands.
+    config = {}
+    if args.config:
+        try:
+            with open(args.config, encoding="utf-8") as f:
+                config = json.load(f)
+        except (OSError, ValueError) as error:
+            ap.error("Cannot read config: %s" % error)
+    defaults = dict(rounds=3, turns=2, settle=20, check_timeout=300, check=[],
+                    independent=False, claude_model=None, gpt_model=None,
+                    claude_effort=None, gpt_effort=None)
+    if not isinstance(config, dict) or set(config) - set(defaults):
+        ap.error("Config must be an object using only: " + ", ".join(defaults))
+    for name, default in defaults.items():
+        value = getattr(args, name)
+        if value is None:
+            value = config.get(name, default)
+        if default is None:
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                ap.error("Expected text for " + name)
+        elif type(value) is not type(default) or (type(default) is int and value < 1):
+            ap.error("Invalid value for " + name)
+        setattr(args, name, value)
+    for check in args.check:
+        try:
+            if not isinstance(check, str) or "\x00" in check or not shlex.split(check):
+                ap.error("Each check must be a nonempty command.")
+        except ValueError as error:
+            ap.error(str(error))
+
+
 def main():
     ap = argparse.ArgumentParser(prog="oddsock", description="Odd Sock pairs Claude Code and Codex.")
     ap.add_argument("task", nargs="*", help="run one task and exit")
     ap.add_argument("--auto", action="store_true", help="don't pause after each review")
-    ap.add_argument("--rounds", type=int, default=3, help="max reviews per task (default 3)")
-    ap.add_argument("--turns", type=int, default=2, help="exchanges in /talk (default 2)")
+    ap.add_argument("--config", metavar="FILE", help="load trusted project defaults from JSON")
+    ap.add_argument("--check", action="append", metavar="COMMAND", help="run before review, repeatable")
+    ap.add_argument("--check-timeout", type=int, metavar="SECS", help="per check (default 300)")
+    ap.add_argument("--independent", action="store_true", default=None,
+                    help="fresh reviewer without builder notes for ordinary reviews")
+    ap.add_argument("--review", action="store_true", help="review all local changes and exit")
+    ap.add_argument("--base", metavar="REF", help="review from the merge base with REF")
+    ap.add_argument("--pr", metavar="NUMBER", help="review a checked-out GitHub PR using gh")
+    ap.add_argument("--json", action="store_true", help="print one JSON report for review mode")
+    ap.add_argument("--plan", action="store_true", help="save a plan for the task and exit")
+    ap.add_argument("--rounds", type=int, help="max reviews per task (default 3)")
+    ap.add_argument("--turns", type=int, help="exchanges in /talk (default 2)")
     ap.add_argument("--watch", action="store_true", help="go straight into watch mode")
-    ap.add_argument("--settle", type=int, default=20, metavar="SECS",
+    ap.add_argument("--settle", type=int, metavar="SECS",
                     help="quiet time before watch mode reviews (default 20)")
     ap.add_argument("--new", action="store_true", help="start fresh sessions")
     ap.add_argument("--allow", action="append", default=[], metavar="RULE",
@@ -752,22 +1231,41 @@ def main():
     ap.add_argument("--claude-bin", default="claude", help=argparse.SUPPRESS)
     ap.add_argument("--codex-bin", default="codex", help=argparse.SUPPRESS)
     args = ap.parse_args()
-    if min(args.rounds, args.turns, args.settle) < 1:
-        ap.error("--rounds, --turns and --settle must be at least 1")
-    for b, fix in ((args.claude_bin, "npm install -g @anthropic-ai/claude-code, then run: claude"),
-                   (args.codex_bin, "npm install -g @openai/codex, then run: codex login")):
-        if not shutil.which(b):
-            sys.exit("Can't find '%s'. Install it with: %s" % (b, fix))
-    if args.doctor and (args.task or args.watch):
-        ap.error("--doctor checks the CLIs on its own")
+    configure(ap, args)
+    review = args.review or args.base is not None or args.pr is not None
+    if args.base is not None and (args.pr is not None or not args.base.strip()):
+        ap.error("--base needs one ref and cannot be combined with --pr")
+    if sum((review, args.plan, args.watch, args.doctor)) > 1:
+        ap.error("Choose only one of review, plan, watch or doctor mode")
+    if args.task and (review or args.doctor or args.watch):
+        ap.error("This mode does not accept a build task")
+    if args.plan and not args.task:
+        ap.error("--plan needs a task")
+    if args.json and not review:
+        ap.error("--json requires --review, --base or --pr")
+    if args.auto and (review or args.plan):
+        ap.error("--auto is for builds and watch mode")
+    if not (review or args.plan) and not shutil.which(args.claude_bin):
+        sys.exit("Can't find Claude Code. Install it and run claude auth login.")
+    if not shutil.which(args.codex_bin):
+        sys.exit("Can't find Codex. Install it and run codex login.")
     if not shutil.which("git"):
         sys.exit("Can't find git. Install Git and add it to PATH.")
-    if os.environ.get("ANTHROPIC_API_KEY"):
+    if not (review or args.plan) and os.environ.get("ANTHROPIC_API_KEY"):
         print(red("ANTHROPIC_API_KEY is set. This may route Claude usage through API billing."))
     if args.doctor:
         sys.exit(0 if check_sign_in(args) else 1)
     try:
         pair = Pair(args)
+        if review:
+            with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+                report = pair.review_changes(args.base, args.pr)
+            if args.json:
+                print(json.dumps(dict(report, usage=pair.state.get("usage", {}))))
+            sys.exit(0 if report["ok"] else 1)
+        if args.plan:
+            pair.plan(" ".join(args.task))
+            return
         if args.task:
             sys.exit(0 if pair.build(" ".join(args.task)) else 1)
         pair.repl()
@@ -775,6 +1273,8 @@ def main():
         print(red(str(e)), file=sys.stderr)
         sys.exit(3)
     except (PairError, OSError) as e:
+        if args.json:
+            print(json.dumps(dict(status="error", ok=False, error=str(e))))
         sys.exit(red(str(e)))
     except (KeyboardInterrupt, EOFError):
         sys.exit("\nStopped. Any edits so far are still there.")
