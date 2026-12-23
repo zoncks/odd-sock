@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""Odd Sock pairs Claude Code and Codex in your terminal.
+
+Run it inside a Git repo or worktree:     oddsock
+One-off task:                            oddsock "fix the empty search state"
+
+Uses your Claude Code and Codex CLI sign-ins. Run oddsock --doctor to check them.
+Session IDs and transcripts live under the worktree's Git metadata directory.
+Odd Sock leaves changes uncommitted for you to review.
+"""
+import argparse
+import datetime
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import readline  # noqa: F401  (line editing and history at the prompt)
+except ImportError:
+    pass
+
+HELP = """
+  <task>           Claude builds it, ChatGPT reviews it, repeat until approved
+  /talk <topic>    They discuss it, read-only. Then type "build what you agreed"
+  /watch           Keep an eye on the worktree: ChatGPT reviews changes from any source
+                   (you, your editor, another agent) once they settle. With /auto on,
+                   Claude fixes what it finds
+  /suggest [area]  Both look for the most valuable improvements and rank them
+  /improve [n]     List the improvements from the last review, or build number n
+  /where           Show the worktree details both models are given
+  /claude <msg>    Message Claude only (it can edit)
+  /gpt <msg>       Message ChatGPT only (read-only)
+  /review          Review the current task's changes, or everything uncommitted
+  /diff            Show what changed since the current task started
+  /auto            Toggle pausing for you after each review
+  /rounds <n>      Max build/review rounds
+  /new             Fresh sessions for both
+  /help  /quit     Ctrl-C stops whoever is working and returns here
+"""
+
+BUILDER = """You are the builder in a pair-programming session. A second model (ChatGPT, via \
+Codex) reviews your changes and the user referees. Keep changes tightly scoped to the task. Run the \
+relevant build or tests when you can, and say plainly what you did not verify. Never commit, push, \
+deploy or submit anything. When you receive review findings, judge each on its merits: fix the \
+valid ones, and push back with evidence from the code on the wrong ones. Do not agree just to be \
+agreeable.
+
+The user is following the conversation, so explain yourself. After building, say what you changed and \
+where, why you did it that way, what you considered and rejected, what you tested, and where you \
+are least sure so the reviewer knows where to dig. When answering a review, go through it by \
+number: agree or disagree, why, and exactly what you changed. Mention bugs or improvements you \
+notice outside the task, but do not build them unasked."""
+
+REVIEWER = """You are the reviewer in a pair-programming session. Claude writes the code, you \
+review it, and the user referees. You are read-only. Read the surrounding code, not only the diff, and \
+follow CLAUDE.md or AGENTS.md if present. Look for real bugs, regressions, data loss, security and \
+privacy problems, concurrency errors, missed requirements, edge cases and missing tests.
+
+Be thorough and explain your thinking, as a good senior engineer would when pairing:
+- summary: what the change does, whether the approach is right, and your overall view.
+- checked: each thing you verified and what you found, including what holds up.
+- findings: anything wrong. Say what is broken, how to trigger it and what the user would see, \
+then give a specific fix, with a short code snippet when that is clearer.
+- improvements: actively look for up to five worthwhile ideas, in or near this code: better \
+design, simpler code, better UX, tests, performance. Say what, why and roughly how much work. \
+These never block approval.
+Detail must be substance: do not invent problems to fill space, and skip style nits a formatter \
+would catch. If Claude pushes \
+back, check the code, then either drop the point or hold it with evidence."""
+
+ALLOW = [
+    "Bash(git status *)", "Bash(git diff *)", "Bash(git log *)",
+    "Bash(xcodebuild build *)", "Bash(xcodebuild test *)",
+    "Bash(xcodebuild -project *)", "Bash(xcodebuild -scheme *)", "Bash(xcodebuild -workspace *)",
+    "Bash(swift build *)", "Bash(swift test *)", "Bash(xcrun simctl *)",
+    "Bash(npm test *)", "Bash(npm run test *)", "Bash(npm run lint *)", "Bash(npm run build *)",
+]
+DENY = ["Bash(git commit *)", "Bash(git push *)"]
+TALK_DENY = ["Edit", "Write", "NotebookEdit", "Bash"]
+
+SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["verdict", "summary", "checked", "findings", "improvements"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["approve", "changes_requested"]},
+        "summary": {"type": "string"},
+        "checked": {"type": "array", "items": {"type": "string"}},
+        "improvements": {"type": "array", "items": {"type": "string"}},
+        "findings": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["severity", "file", "line", "problem", "trigger", "suggestion"],
+            "properties": {
+                "severity": {"type": "string", "enum": ["blocker", "should_fix", "minor"]},
+                "file": {"type": "string"},
+                "line": {"type": ["integer", "null"]},
+                "problem": {"type": "string"},
+                "trigger": {"type": "string"},
+                "suggestion": {"type": "string"},
+            }}},
+    },
+}
+
+TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def paint(code, s):
+    return "\033[%sm%s\033[0m" % (code, s) if TTY else s
+
+
+def dim(s): return paint("2", s)
+def orange(s): return paint("1;38;5;208", s)
+def green(s): return paint("1;38;5;42", s)
+def red(s): return paint("1;31", s)
+
+
+class PairError(Exception):
+    pass
+
+
+class Pair:
+    def __init__(self, args):
+        self.args = args
+        self.auto = args.auto
+        self.last_review = None  # the latest review Claude has not been shown
+        self.reviewed = None  # the exact tree ChatGPT last finished reviewing
+        self.rounds = args.rounds
+        self.root = self.git("rev-parse", "--show-toplevel", cwd=os.getcwd())
+        gitdir = self.git("rev-parse", "--absolute-git-dir")
+        self.dir = os.path.join(gitdir, "odd-sock")
+        os.makedirs(self.dir, exist_ok=True)
+        self.state_path = os.path.join(self.dir, "state.json")
+        self.schema = os.path.join(self.dir, "review-schema.json")
+        with open(self.schema, "w") as f:
+            json.dump(SCHEMA, f)
+        self.state = {"claude": None, "gpt": None, "base": None, "task": None,
+                      "improvements": []}
+        try:
+            with open(self.state_path) as f:
+                self.state.update(json.load(f))
+        except (OSError, ValueError):
+            pass
+        if args.new:
+            self.reset()
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        self.transcript = os.path.join(self.dir, stamp + ".md")
+
+    # ---- plumbing -------------------------------------------------------
+    def git(self, *a, cwd=None, env=None):
+        r = subprocess.run(["git"] + list(a), cwd=cwd or self.root, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True)
+        if r.returncode:
+            raise PairError("git %s: %s" % (a[0], r.stderr.strip()))
+        return r.stdout.strip()
+
+    def save(self):
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.state, f, indent=2)
+        os.replace(tmp, self.state_path)
+
+    def reset(self):
+        self.state = {"claude": None, "gpt": None, "base": None, "task": None,
+                      "improvements": []}
+        self.save()
+
+    def log(self, who, text):
+        with open(self.transcript, "a", encoding="utf-8") as f:
+            f.write("## %s\n\n%s\n\n" % (who, text))
+
+    def snapshot(self):
+        """Tree hash of the working copy, untracked files included.
+        Uses a throwaway index, so your staging area is untouched."""
+        fd, idx = tempfile.mkstemp(dir=self.dir, prefix="index-")
+        os.close(fd)
+        try:
+            real = self.git("rev-parse", "--git-path", "index")
+            real = os.path.join(self.root, real)
+            if os.path.exists(real):
+                shutil.copyfile(real, idx)
+            else:
+                os.unlink(idx)
+            env = dict(os.environ, GIT_INDEX_FILE=idx)
+            self.git("add", "-A", env=env)
+            return self.git("write-tree", env=env)
+        finally:
+            for p in (idx, idx + ".lock"):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def where(self):
+        """Fresh worktree facts, sent with every message to both models."""
+        def cap(text, n):
+            rows = text.splitlines()
+            return "\n".join(rows[:n] + (["... %d more" % (len(rows) - n)] if len(rows) > n else []))
+        others, path = [], None
+        for row in self.git("worktree", "list", "--porcelain").splitlines():
+            if row.startswith("worktree "):
+                path = row[9:]
+                if os.path.realpath(path) != os.path.realpath(self.root):
+                    others.append(path)
+            elif row.startswith("branch ") and others and others[-1] == path:
+                others[-1] += "  (%s)" % row[7:].replace("refs/heads/", "")
+        try:
+            log = self.git("log", "-5", "--oneline")
+        except PairError:
+            log = "(no commits yet)"
+        # Not self.git: its strip() would eat the first status column.
+        status = subprocess.run(["git", "status", "--short"], cwd=self.root,
+                                stdout=subprocess.PIPE, universal_newlines=True).stdout.rstrip()
+        out = "Worktree: %s\nBranch: %s\nRecent commits:\n%s\nUncommitted:\n%s" % (
+            self.root, self.git("branch", "--show-current") or "(detached)", log,
+            cap(status, 40) or "(clean)")
+        if others:
+            out += "\nOther worktrees of this repo (leave these alone):\n" + cap("\n".join(others), 30)
+        return out
+
+    def with_where(self, prompt):
+        return "<worktree>\n%s\n</worktree>\n\n%s" % (self.where(), prompt)
+
+    def head_tree(self):
+        try:
+            return self.git("rev-parse", "HEAD^{tree}")
+        except PairError:  # no commits yet
+            return self.git("hash-object", "-t", "tree", "-w", os.devnull)
+
+    def stream(self, cmd, prompt, on_event):
+        """Run a CLI, feed the prompt on stdin, hand each JSON line to on_event."""
+        with tempfile.TemporaryFile("w+") as err, tempfile.TemporaryFile("w+") as inp:
+            inp.write(prompt)
+            inp.seek(0)
+            p = subprocess.Popen(cmd, cwd=self.root, stdin=inp, stdout=subprocess.PIPE,
+                                 stderr=err, universal_newlines=True, bufsize=1)
+            try:
+                for line in p.stdout:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict):
+                        on_event(ev)
+                p.wait()
+            except BaseException:
+                p.terminate()
+                try:
+                    p.wait(5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                raise
+            finally:
+                p.stdout.close()
+            err.seek(0)
+            return p.returncode, err.read().strip()
+
+    # ---- the two models -------------------------------------------------
+    def claude(self, prompt, talk=False):
+        print("\n" + orange("● Claude"))
+        cmd = [self.args.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
+               "--strict-mcp-config", "--append-system-prompt", BUILDER]
+        if talk:
+            cmd += ["--disallowedTools"] + TALK_DENY
+        else:
+            cmd += ["--permission-mode", "acceptEdits",
+                    "--allowedTools"] + ALLOW + self.args.allow + ["--disallowedTools"] + DENY
+        if self.args.claude_model:
+            cmd += ["--model", self.args.claude_model]
+        if self.args.claude_effort:
+            cmd += ["--effort", self.args.claude_effort]
+        if self.state["claude"]:
+            cmd += ["--resume", self.state["claude"]]
+        out = {}
+
+        def on(ev):
+            t = ev.get("type")
+            if ev.get("session_id") and ev["session_id"] != self.state["claude"]:
+                self.state["claude"] = ev["session_id"]
+                self.save()
+            if t == "assistant" and not ev.get("parent_tool_use_id"):
+                for b in (ev.get("message") or {}).get("content") or []:
+                    if b.get("type") == "text" and b["text"].strip():
+                        print(b["text"].strip())
+                    elif b.get("type") == "tool_use":
+                        i = b.get("input") or {}
+                        what = (i.get("command") or i.get("file_path") or i.get("pattern")
+                                or i.get("description") or "")
+                        what = str(what).replace(self.root + "/", "").split("\n")[0][:100]
+                        print(dim("  %s %s" % (b.get("name"), what)))
+            elif t == "result":
+                out.update(ev)
+
+        code, err = self.stream(cmd, self.with_where(prompt), on)
+        if code or out.get("is_error") or "result" not in out:
+            raise PairError("Claude failed: %s" % (
+                out.get("result") or out.get("errors") or err or "exit %s" % code))
+        denied = out.get("permission_denials") or []
+        if denied:
+            print(red("  Blocked by permissions: ") + ", ".join(sorted({
+                str((d.get("tool_input") or {}).get("command") or d.get("tool_name"))[:80]
+                for d in denied})))
+            print(dim('  Allow one with: oddsock --allow "Bash(the command *)"'))
+        self.log("Claude", out["result"])
+        return out["result"]
+
+    def gpt(self, prompt, review=False):
+        print("\n" + green("● ChatGPT"))
+        cmd = [self.args.codex_bin, "exec", "-s", "read-only", "-C", self.root]
+        first = not self.state["gpt"]
+        if not first:
+            cmd += ["resume", self.state["gpt"]]
+        cmd += ["--json", "--ignore-user-config"]
+        if self.args.gpt_model:
+            cmd += ["-m", self.args.gpt_model]
+        if self.args.gpt_effort:
+            cmd += ["--effort", self.args.gpt_effort]
+        if review:
+            cmd += ["--output-schema", self.schema]
+        cmd += ["-"]
+        got = {"text": None, "error": None}
+
+        def on(ev):
+            t = ev.get("type")
+            if t == "thread.started" and ev.get("thread_id"):
+                self.state["gpt"] = ev["thread_id"]
+                self.save()
+            elif t == "item.started" and (ev.get("item") or {}).get("type") == "command_execution":
+                print(dim("  " + str(ev["item"].get("command", "")).split("\n")[0][:100]))
+            elif t == "item.completed" and (ev.get("item") or {}).get("type") == "agent_message":
+                got["text"] = ev["item"].get("text")
+                if not review:
+                    print(got["text"])
+            elif t == "turn.failed":
+                got["error"] = (ev.get("error") or {}).get("message") or "turn failed"
+            elif t == "error":
+                got["last_error"] = ev.get("message")
+
+        code, err = self.stream(cmd, (REVIEWER + "\n\n" if first else "")
+                                + self.with_where(prompt), on)
+        if code or got["error"] or not got["text"]:
+            if first:  # the reviewer brief may never have landed: start clean next time
+                self.state["gpt"] = None
+                self.save()
+            raise PairError("ChatGPT failed: %s" % (
+                got["error"] or got.get("last_error") or err or "exit %s" % code))
+        if not review:
+            self.log("ChatGPT", got["text"])
+        return got["text"]
+
+    # ---- workflows ------------------------------------------------------
+    def review(self, base, head, task, note):
+        raw = self.gpt(
+            "Review this change.\n\nTASK:\n%s\n\nCLAUDE'S NOTE:\n%s\n\n"
+            "See exactly what changed with:\n  git diff %s %s\n"
+            "The working copy holds the new version. Use verdict changes_requested only if there "
+            "is at least one blocker or should_fix finding." % (task, note, base, head),
+            review=True)
+        try:
+            r = json.loads(raw)
+            r["verdict"], r["findings"], r["summary"], r["improvements"], r["checked"]
+        except (ValueError, KeyError, TypeError):
+            raise PairError("ChatGPT's review was not in the expected format:\n" + str(raw))
+        def indent(t):
+            return str(t).strip().replace("\n", "\n   ")
+        lines = [r["summary"]]
+        if r["checked"]:
+            lines.append("\nChecked:")
+            lines += ["- " + indent(c) for c in r["checked"]]
+        if r["findings"]:
+            lines.append("\nFindings:")
+        for n, f in enumerate(r["findings"], 1):
+            where = f["file"] + (":%s" % f["line"] if f["line"] else "")
+            lines.append("%d. [%s] %s\n   %s\n   How it happens: %s\n   Fix: %s\n" % (
+                n, f["severity"], where, indent(f["problem"]), indent(f["trigger"]),
+                indent(f["suggestion"])))
+        text = "\n".join(lines).rstrip()
+        print(text)
+        if r["improvements"]:
+            self.state["improvements"] = r["improvements"]
+            self.save()
+            self.show_improvements()
+        # The findings decide, not the label, so the two can never disagree.
+        r["ok"] = not any(f["severity"] != "minor" for f in r["findings"]) \
+            and r["verdict"] == "approve"
+        r["text"] = self.last_review = text
+        self.reviewed = head
+        print(green("✓ Approved") if r["ok"] else red("✗ Changes requested"))
+        self.log("ChatGPT review (%s)" % ("approved" if r["ok"] else "changes requested"),
+                 text + "".join("\n- Improvement: " + i for i in r["improvements"]))
+        return r
+
+    def show_improvements(self):
+        print(dim("Ideas for later (/improve n builds one):"))
+        for n, i in enumerate(self.state["improvements"], 1):
+            print("  %d. %s" % (n, i))
+
+    def build(self, task):
+        base, before = self.snapshot(), (self.state["base"], self.state["task"])
+        self.state.update(base=base, task=task)
+        self.save()
+        self.log("User", task)
+        note = self.claude(task)
+        head = self.snapshot()
+        if head == base:
+            self.state["base"], self.state["task"] = before
+            self.save()
+            print(dim("\nNo files changed, so there is nothing to review."))
+            return True
+        return self.iterate(base, head, task, note)
+
+    def iterate(self, base, head, task, note):
+        for n in range(1, self.rounds + 1):
+            print(dim("\n── review %d of %d ──" % (n, self.rounds)))
+            r = self.review(base, head, task, note)
+            if r["ok"]:
+                self.finish(base, head)
+                return True
+            if n == self.rounds:
+                break
+            steer = ""
+            if not self.auto:
+                steer = input(dim("\nEnter = Claude responds · type to steer · s = stop > ")).strip()
+                while steer.startswith("/") and steer not in ("/quit", "/q", "/exit"):
+                    steer = input(dim("Commands wait until the task ends. Enter, steer or s > ")).strip()
+                if steer.lower() in ("s", "stop", "/quit", "/q", "/exit"):
+                    self.finish(base, head)
+                    return False
+            msg = "ChatGPT's review:\n\n%s\n\nGo through it by number. Fix what is valid and say " \
+                  "what you changed; for anything you reject, give your evidence." % r["text"]
+            if steer:
+                self.log("User", steer)
+                task += "\n\nThe user added: " + steer
+                self.state["task"] = task
+                self.save()
+                msg += "\n\nThe user says (this outranks the review): " + steer
+            note = self.claude(msg)
+            self.last_review = None
+            head = self.snapshot()
+        print(red("\nStill not agreed after %d reviews. Your call." % self.rounds))
+        self.finish(base, head)
+        return False
+
+    def notify(self, text):
+        if sys.platform == "darwin":
+            subprocess.run(["osascript", "-e", "on run a", "-e",
+                            'display notification (item 1 of a) with title "Odd Sock"',
+                            "-e", "end run", text],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def watch(self):
+        """Poll the worktree; review each batch of edits once it has been quiet for a while."""
+        base = seen = self.snapshot()
+        branch = self.git("branch", "--show-current")
+        changed_at = None
+        hello = dim("\nWatching %s. Reviews start %ds after edits stop. Enter to stop." % (
+            branch or "detached HEAD", self.args.settle))
+        print(hello)
+        while True:
+            if select.select([sys.stdin], [], [], min(3, self.args.settle))[0]:
+                sys.stdin.readline()
+                print("Stopped watching.")
+                return
+            try:
+                now = self.snapshot()
+                current = self.git("branch", "--show-current")
+            except PairError:  # a file vanished mid-read or git is busy: try again shortly
+                continue
+            if current != branch:
+                branch, base, seen, changed_at = current, now, now, None
+                print(dim("Switched to %s. Watching from here." % (branch or "detached HEAD")))
+                continue
+            if now != seen:
+                seen, changed_at = now, time.time()
+            if changed_at is None or time.time() - changed_at < self.args.settle:
+                continue
+            changed_at = None
+            if now == base:  # edited, then put back
+                continue
+            print("\n" + self.git("diff", "--stat", base, now))
+            task = "Not stated. These edits were spotted by watch mode; infer the intent."
+            self.state.update(base=base, task=task)
+            self.save()
+            self.reviewed = None
+            try:
+                if self.auto:
+                    ok = self.iterate(base, now, task, "None: author unknown.")
+                else:
+                    ok = self.review(base, now, task, "None: author unknown.")["ok"]
+                    if not ok:
+                        print(dim("To fix: Enter to stop watching, then /claude fix the review "
+                                  "findings"))
+                self.notify("%s: %s" % (branch or "detached", "approved" if ok else
+                                        "ChatGPT found something"))
+            except PairError as e:
+                print(red(str(e)))
+                print(dim("Anything not reviewed will be included after the next edit."))
+                self.notify("Review failed")
+            # Advance only to what was actually reviewed, never to what is on disk now, so
+            # edits that landed meanwhile get their own review. After a failure the baseline
+            # stays put, and the next edit triggers the retry.
+            if self.reviewed:
+                base = seen = self.reviewed
+            print(hello)
+
+    def finish(self, base, head):
+        print("\n" + self.git("diff", "--stat", base, head))
+        print(dim("Uncommitted, for you to check. Transcript: " + self.transcript))
+
+    def talk(self, topic):
+        self.log("User", "Discuss: " + topic)
+        c = self.claude("Discuss this with ChatGPT before anyone writes code. Read the code you "
+                        "need, then give your proposed approach and its weakest point.\n\n" + topic,
+                        talk=True)
+        for n in range(self.args.turns):
+            g = self.gpt("Discussion, not a review. Topic: %s\n\nClaude says:\n%s\n\nCheck it "
+                         "against the code. Say what you agree with, what you would change and "
+                         "why, any risks or bugs you can see coming, and better alternatives." % (topic, c))
+            last = n == self.args.turns - 1
+            c = self.claude("ChatGPT says:\n%s\n\n%s" % (g, (
+                "Close the discussion: the agreed plan in steps, then anything still disputed for "
+                "the user to decide." if last else "Take each point in turn: concede, or hold with evidence.")),
+                talk=True)
+
+    def command(self, line):
+        """Returns False to quit."""
+        word, _, rest = line.partition(" ")
+        rest = rest.strip()
+        if word in ("/quit", "/exit", "/q"):
+            return False
+        if word == "/help":
+            print(HELP)
+        elif word == "/talk" and rest:
+            self.talk(rest)
+        elif word == "/watch":
+            self.watch()
+        elif word == "/where":
+            print(self.where())
+        elif word == "/suggest":
+            self.talk("The most valuable improvements to %s. Rank at most five by value against "
+                      "effort, with file references. Skip anything cosmetic." % (
+                          rest or "the code on this branch"))
+        elif word == "/improve":
+            ideas = self.state["improvements"]
+            if not ideas:
+                print("No improvements noted yet. They come with reviews; or try /suggest.")
+            elif rest.isdigit() and 1 <= int(rest) <= len(ideas):
+                self.build(ideas[int(rest) - 1])
+            else:
+                self.show_improvements()
+        elif word == "/claude" and rest:
+            self.log("User to Claude", rest)
+            if self.last_review:
+                rest = "ChatGPT's latest review, for context:\n%s\n\nThe user says: %s" % (
+                    self.last_review, rest)
+                self.last_review = None
+            self.claude(rest)
+        elif word == "/gpt" and rest:
+            self.log("User to ChatGPT", rest)
+            self.gpt(rest)
+        elif word == "/review":
+            base, head = self.state["base"] or self.head_tree(), self.snapshot()
+            if base == head:
+                print("Nothing has changed.")
+            else:
+                self.review(base, head, self.state["task"] or "Not stated: review all uncommitted "
+                            "changes.", "None: the user asked for this review.")
+        elif word == "/diff":
+            base = self.state["base"] or self.head_tree()
+            subprocess.run(["git", "diff", base, self.snapshot()], cwd=self.root)
+        elif word == "/auto":
+            self.auto = not self.auto
+            print("Auto is %s." % ("on: no pause between rounds" if self.auto else "off"))
+        elif word == "/rounds" and rest.isdigit() and int(rest) > 0:
+            self.rounds = int(rest)
+            print("Up to %d reviews per task." % self.rounds)
+        elif word == "/new":
+            self.reset()
+            print("Fresh sessions for both.")
+        elif word.startswith("/"):
+            print("Not a command, or it needs some text after it. /help lists them.")
+        else:
+            self.build(line)
+        return True
+
+    def repl(self):
+        branch = self.git("branch", "--show-current") or "detached"
+        print("%s builds, %s reviews  %s" % (orange("Claude"), green("ChatGPT"),
+              dim("%s (%s)" % (os.path.basename(self.root), branch))))
+        print(dim("Type a task, or /help." + (
+            " Carrying on from last time; /new starts fresh." if self.state["claude"] else "")))
+        pending = "/watch" if self.args.watch else None
+        while True:
+            try:
+                line, pending = pending or input("\noddsock> ").strip(), None
+                if line and not self.command(line):
+                    return
+            except EOFError:
+                print()
+                return
+            except KeyboardInterrupt:
+                print(dim("\nStopped. Any edits so far are still there. /quit to leave."))
+            except PairError as e:
+                print(red(str(e)))
+
+
+def check_sign_in(args):
+    """Report the CLIs' sign-in status without making a model request."""
+    checks = (
+        ("Claude", [args.claude_bin, "auth", "status"], args.claude_model, args.claude_effort),
+        ("Codex", [args.codex_bin, "login", "status"], args.gpt_model, args.gpt_effort),
+    )
+    all_ready = True
+    for name, command, model, effort in checks:
+        print("%s options: model=%s, effort=%s (requested)" % (
+            name, model or "CLI default", effort or "CLI default"))
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            print(red("%s sign-in status unavailable." % name))
+            all_ready = False
+            continue
+        if result.returncode != 0:
+            print(red("%s did not confirm sign-in. Use %s." % (
+                name, "claude auth login" if name == "Claude" else "codex login")))
+            all_ready = False
+            continue
+
+        method = None
+        if name == "Claude":
+            try:
+                status = json.loads(result.stdout)
+            except ValueError:
+                status = {}
+            if isinstance(status, dict):
+                if status.get("loggedIn") is False:
+                    print(red("Claude is signed out. Use claude auth login."))
+                    all_ready = False
+                    continue
+                method = {
+                    "claude.ai": "Claude account",
+                    "oauth_token": "OAuth token",
+                    "api_key": "API key",
+                    "api_key_helper": "API key helper",
+                    "third_party": "third-party provider",
+                }.get(status.get("authMethod"))
+        else:
+            # The API key variant may include a key fragment. Keep the method only.
+            status = (result.stdout + result.stderr).lower()
+            if "logged in using chatgpt" in status:
+                method = "ChatGPT"
+            elif "logged in using an api key" in status or "logged in using api key" in status:
+                method = "API key"
+        print("%s sign-in confirmed%s." % (name, " (%s)" % method if method else ""))
+
+    print("Model access and effort are checked by the provider when a session runs.")
+    return all_ready
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="oddsock", description="Odd Sock pairs Claude Code and Codex.")
+    ap.add_argument("task", nargs="*", help="run one task and exit")
+    ap.add_argument("--auto", action="store_true", help="don't pause after each review")
+    ap.add_argument("--rounds", type=int, default=3, help="max reviews per task (default 3)")
+    ap.add_argument("--turns", type=int, default=2, help="exchanges in /talk (default 2)")
+    ap.add_argument("--watch", action="store_true", help="go straight into watch mode")
+    ap.add_argument("--settle", type=int, default=20, metavar="SECS",
+                    help="quiet time before watch mode reviews (default 20)")
+    ap.add_argument("--new", action="store_true", help="start fresh sessions")
+    ap.add_argument("--allow", action="append", default=[], metavar="RULE",
+                    help='extra Claude permission, e.g. "Bash(make *)"; repeatable')
+    ap.add_argument("--doctor", action="store_true", help="check local CLI sign-ins and display requested options")
+    ap.add_argument("--claude-model", help="model to pass to Claude Code")
+    ap.add_argument("--gpt-model", help="model to pass to Codex")
+    ap.add_argument("--claude-effort", help="reasoning effort to pass to Claude Code")
+    ap.add_argument("--gpt-effort", help="reasoning effort to pass to Codex")
+    ap.add_argument("--claude-bin", default="claude", help=argparse.SUPPRESS)
+    ap.add_argument("--codex-bin", default="codex", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+    if min(args.rounds, args.turns, args.settle) < 1:
+        ap.error("--rounds, --turns and --settle must be at least 1")
+    for b, fix in ((args.claude_bin, "npm install -g @anthropic-ai/claude-code, then run: claude"),
+                   (args.codex_bin, "npm install -g @openai/codex, then run: codex login")):
+        if not shutil.which(b):
+            sys.exit("Can't find '%s'. Install it with: %s" % (b, fix))
+    if args.doctor and (args.task or args.watch):
+        ap.error("--doctor checks the CLIs on its own")
+    if not shutil.which("git"):
+        sys.exit("Can't find git. Install Git and add it to PATH.")
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        print(red("ANTHROPIC_API_KEY is set. This may route Claude usage through API billing."))
+    if args.doctor:
+        sys.exit(0 if check_sign_in(args) else 1)
+    try:
+        pair = Pair(args)
+        if args.task:
+            sys.exit(0 if pair.build(" ".join(args.task)) else 1)
+        pair.repl()
+    except PairError as e:
+        sys.exit(red(str(e)))
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nStopped. Any edits so far are still there.")
+
+
+if __name__ == "__main__":
+    main()
