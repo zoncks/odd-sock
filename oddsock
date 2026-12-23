@@ -122,6 +122,14 @@ class PairError(Exception):
     pass
 
 
+class Blocked(PairError):
+    """Claude reported a permission denial during a build."""
+
+
+class StaleReview(PairError):
+    """The checkout or the files changed during a round."""
+
+
 class Pair:
     def __init__(self, args):
         self.args = args
@@ -137,14 +145,14 @@ class Pair:
         self.schema = os.path.join(self.dir, "review-schema.json")
         with open(self.schema, "w") as f:
             json.dump(SCHEMA, f)
-        self.state = {"claude": None, "gpt": None, "base": None, "task": None,
-                      "improvements": []}
+        self.state = {}
         try:
             with open(self.state_path) as f:
                 self.state.update(json.load(f))
         except (OSError, ValueError):
             pass
-        if args.new:
+        self.context = self.checkout()
+        if args.new or self.state.get("context") != self.context:
             self.reset()
         stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
         self.transcript = os.path.join(self.dir, stamp + ".md")
@@ -165,9 +173,41 @@ class Pair:
         os.replace(tmp, self.state_path)
 
     def reset(self):
+        self.last_review = self.reviewed = None
         self.state = {"claude": None, "gpt": None, "base": None, "task": None,
-                      "improvements": []}
+                      "improvements": [], "context": self.context}
         self.save()
+
+    def checkout(self):
+        # One read covers new repositories, detached HEAD and same-commit switches.
+        status = self.git("--no-optional-locks", "status", "--porcelain=v2", "--branch",
+                          "--no-ahead-behind", "-uno", "--ignore-submodules=all")
+        headers = dict(row[2:].split(" ", 1) for row in status.splitlines()
+                       if row.startswith("# branch."))
+        return {"branch": headers["branch.head"], "commit": headers["branch.oid"]}
+
+    def sync_checkout(self):
+        current = self.checkout()
+        if current == self.context:
+            return False
+        self.context = current
+        self.reset()
+        print(dim("Branch or HEAD changed. Starting fresh sessions."))
+        return True
+
+    def check_checkout(self):
+        if self.checkout() != self.context:
+            raise StaleReview("Branch or HEAD changed. Stopped this round.")
+
+    def current_tree(self):
+        self.check_checkout()
+        tree = self.snapshot()
+        self.check_checkout()
+        return tree
+
+    def check_tree(self, expected):
+        if self.current_tree() != expected:
+            raise StaleReview("Files changed during the round. Review the newer edits again.")
 
     def log(self, who, text):
         with open(self.transcript, "a", encoding="utf-8") as f:
@@ -259,7 +299,7 @@ class Pair:
             return p.returncode, err.read().strip()
 
     # ---- the two models -------------------------------------------------
-    def claude(self, prompt, talk=False):
+    def claude(self, prompt, talk=False, expected=None):
         print("\n" + orange("● Claude"))
         cmd = [self.args.claude_bin, "-p", "--output-format", "stream-json", "--verbose",
                "--strict-mcp-config", "--append-system-prompt", BUILDER]
@@ -294,7 +334,13 @@ class Pair:
             elif t == "result":
                 out.update(ev)
 
-        code, err = self.stream(cmd, self.with_where(prompt), on)
+        prompt = self.with_where(prompt)
+        if expected is not None:
+            self.check_tree(expected)
+        else:
+            self.check_checkout()
+        code, err = self.stream(cmd, prompt, on)
+        self.check_checkout()
         if code or out.get("is_error") or "result" not in out:
             raise PairError("Claude failed: %s" % (
                 out.get("result") or out.get("errors") or err or "exit %s" % code))
@@ -305,6 +351,8 @@ class Pair:
                 for d in denied})))
             print(dim('  Allow one with: oddsock --allow "Bash(the command *)"'))
         self.log("Claude", out["result"])
+        if denied and not talk:
+            raise Blocked("Claude reported blocked tools. Check any partial edits with /review.")
         return out["result"]
 
     def gpt(self, prompt, review=False):
@@ -339,8 +387,9 @@ class Pair:
             elif t == "error":
                 got["last_error"] = ev.get("message")
 
-        code, err = self.stream(cmd, (REVIEWER + "\n\n" if first else "")
-                                + self.with_where(prompt), on)
+        prompt = (REVIEWER + "\n\n" if first else "") + self.with_where(prompt)
+        self.check_checkout()
+        code, err = self.stream(cmd, prompt, on)
         if code or got["error"] or not got["text"]:
             if first:  # the reviewer brief may never have landed: start clean next time
                 self.state["gpt"] = None
@@ -378,12 +427,14 @@ class Pair:
                 n, f["severity"], where, indent(f["problem"]), indent(f["trigger"]),
                 indent(f["suggestion"])))
         text = "\n".join(lines).rstrip()
+        # Never publish findings, save ideas or approve a superseded snapshot.
+        self.check_tree(head)
         print(text)
+        self.state["improvements"] = r["improvements"]
+        self.save()
         if r["improvements"]:
-            self.state["improvements"] = r["improvements"]
-            self.save()
             self.show_improvements()
-        # The findings decide, not the label, so the two can never disagree.
+        # An approval needs both an affirmative verdict and no serious findings.
         r["ok"] = not any(f["severity"] != "minor" for f in r["findings"]) \
             and r["verdict"] == "approve"
         r["text"] = self.last_review = text
@@ -399,17 +450,28 @@ class Pair:
             print("  %d. %s" % (n, i))
 
     def build(self, task):
-        base, before = self.snapshot(), (self.state["base"], self.state["task"])
+        base, before = self.current_tree(), (self.state["base"], self.state["task"])
         self.state.update(base=base, task=task)
         self.save()
-        self.log("User", task)
-        note = self.claude(task)
-        head = self.snapshot()
+        try:
+            self.log("User", task)
+            note = self.claude(task, expected=base)
+        except (PairError, OSError, KeyboardInterrupt):
+            # Keep the new baseline if there are partial edits or Git is unavailable.
+            try:
+                if self.current_tree() == base:
+                    self.state["base"], self.state["task"] = before
+                    self.save()
+            except (PairError, OSError):
+                pass
+            raise
+        head = self.current_tree()
         if head == base:
             self.state["base"], self.state["task"] = before
             self.save()
             print(dim("\nNo files changed, so there is nothing to review."))
             return True
+        self.last_review = None
         return self.iterate(base, head, task, note)
 
     def iterate(self, base, head, task, note):
@@ -437,9 +499,9 @@ class Pair:
                 self.state["task"] = task
                 self.save()
                 msg += "\n\nThe user says (this outranks the review): " + steer
-            note = self.claude(msg)
+            note = self.claude(msg, expected=head)
             self.last_review = None
-            head = self.snapshot()
+            head = self.current_tree()
         print(red("\nStill not agreed after %d reviews. Your call." % self.rounds))
         self.finish(base, head)
         return False
@@ -453,29 +515,33 @@ class Pair:
 
     def watch(self):
         """Poll the worktree; review each batch of edits once it has been quiet for a while."""
-        base = seen = self.snapshot()
-        branch = self.git("branch", "--show-current")
+        def announce():
+            print(dim("\nWatching %s. Reviews start %ds after edits stop. Enter to stop." % (
+                self.context["branch"], self.args.settle)))
+
+        base = seen = self.current_tree()
         changed_at = None
-        hello = dim("\nWatching %s. Reviews start %ds after edits stop. Enter to stop." % (
-            branch or "detached HEAD", self.args.settle))
-        print(hello)
+        announce()
         while True:
             if select.select([sys.stdin], [], [], min(3, self.args.settle))[0]:
                 sys.stdin.readline()
                 print("Stopped watching.")
                 return
             try:
+                if self.sync_checkout():
+                    base = seen = changed_at = None
                 now = self.snapshot()
-                current = self.git("branch", "--show-current")
+                self.check_checkout()
             except PairError:  # a file vanished mid-read or git is busy: try again shortly
                 continue
-            if current != branch:
-                branch, base, seen, changed_at = current, now, now, None
-                print(dim("Switched to %s. Watching from here." % (branch or "detached HEAD")))
+            if base is None:
+                base = seen = now
+                announce()
                 continue
+            tick = time.monotonic()
             if now != seen:
-                seen, changed_at = now, time.time()
-            if changed_at is None or time.time() - changed_at < self.args.settle:
+                seen, changed_at = now, tick
+            if changed_at is None or tick - changed_at < self.args.settle:
                 continue
             changed_at = None
             if now == base:  # edited, then put back
@@ -484,7 +550,7 @@ class Pair:
             task = "Not stated. These edits were spotted by watch mode; infer the intent."
             self.state.update(base=base, task=task)
             self.save()
-            self.reviewed = None
+            self.last_review = self.reviewed = None
             try:
                 if self.auto:
                     ok = self.iterate(base, now, task, "None: author unknown.")
@@ -493,8 +559,11 @@ class Pair:
                     if not ok:
                         print(dim("To fix: Enter to stop watching, then /claude fix the review "
                                   "findings"))
-                self.notify("%s: %s" % (branch or "detached", "approved" if ok else
+                self.notify("%s: %s" % (self.context["branch"], "approved" if ok else
                                         "ChatGPT found something"))
+            except StaleReview as e:
+                print(red(str(e)))
+                self.notify("Review stopped because the checkout or files changed")
             except PairError as e:
                 print(red(str(e)))
                 print(dim("Anything not reviewed will be included after the next edit."))
@@ -504,7 +573,7 @@ class Pair:
             # stays put, and the next edit triggers the retry.
             if self.reviewed:
                 base = seen = self.reviewed
-            print(hello)
+            announce()
 
     def finish(self, base, head):
         print("\n" + self.git("diff", "--stat", base, head))
@@ -531,6 +600,7 @@ class Pair:
         rest = rest.strip()
         if word in ("/quit", "/exit", "/q"):
             return False
+        self.sync_checkout()
         if word == "/help":
             print(HELP)
         elif word == "/talk" and rest:
@@ -553,16 +623,18 @@ class Pair:
                 self.show_improvements()
         elif word == "/claude" and rest:
             self.log("User to Claude", rest)
+            expected = None
             if self.last_review:
+                expected = self.reviewed
                 rest = "ChatGPT's latest review, for context:\n%s\n\nThe user says: %s" % (
                     self.last_review, rest)
                 self.last_review = None
-            self.claude(rest)
+            self.claude(rest, expected=expected)
         elif word == "/gpt" and rest:
             self.log("User to ChatGPT", rest)
             self.gpt(rest)
         elif word == "/review":
-            base, head = self.state["base"] or self.head_tree(), self.snapshot()
+            base, head = self.state["base"] or self.head_tree(), self.current_tree()
             if base == head:
                 print("Nothing has changed.")
             else:
@@ -570,7 +642,7 @@ class Pair:
                             "changes.", "None: the user asked for this review.")
         elif word == "/diff":
             base = self.state["base"] or self.head_tree()
-            subprocess.run(["git", "diff", base, self.snapshot()], cwd=self.root)
+            subprocess.run(["git", "diff", base, self.current_tree()], cwd=self.root)
         elif word == "/auto":
             self.auto = not self.auto
             print("Auto is %s." % ("on: no pause between rounds" if self.auto else "off"))
@@ -603,7 +675,7 @@ class Pair:
                 return
             except KeyboardInterrupt:
                 print(dim("\nStopped. Any edits so far are still there. /quit to leave."))
-            except PairError as e:
+            except (PairError, OSError) as e:
                 print(red(str(e)))
 
 
@@ -699,7 +771,10 @@ def main():
         if args.task:
             sys.exit(0 if pair.build(" ".join(args.task)) else 1)
         pair.repl()
-    except PairError as e:
+    except Blocked as e:
+        print(red(str(e)), file=sys.stderr)
+        sys.exit(3)
+    except (PairError, OSError) as e:
         sys.exit(red(str(e)))
     except (KeyboardInterrupt, EOFError):
         sys.exit("\nStopped. Any edits so far are still there.")
