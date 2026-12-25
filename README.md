@@ -82,6 +82,7 @@ Type a task in plain English. When it finishes, use `/diff` to see the changes, 
 | `/plan <task>` then `/build` | Agree a plan and what counts as done before any code is written |
 | `/pick <task>` | Claude proposes what to work on and ChatGPT challenges it first |
 | `/ask <question>` | Ask both about their reasoning, or use `/ask claude` or `/ask gpt` |
+| `/ask gpt` | On its own, get ChatGPT's view of whatever you were just shown |
 | `/review` | Review changes you made yourself |
 | `/diff` | See what changed |
 | `/more` | Read the last report and review in full |
@@ -91,7 +92,11 @@ Type a task in plain English. When it finishes, use `/diff` to see the changes, 
 | `/permissions auto` | Stop being asked to approve commands (read the next section first) |
 | `/help` | Everything else |
 
-Ctrl-C stops whoever is working. `/quit` leaves.
+Ctrl-C stops whoever is working. `exit` leaves. If you paste several lines, they stay together as one message and wait for you to press Enter.
+
+## When ChatGPT runs out
+
+Odd Sock checks before Claude starts. If your ChatGPT allowance has run out, it offers a **backup reviewer**: a fresh Claude session that can read but not edit, and starts without the builder's conversation. It shares Claude's blind spots, so it is a weaker check than ChatGPT, and its verdicts are always labelled. ChatGPT takes over again once its allowance resets. The backup uses your Claude allowance, and `/model backup` picks a different model for it.
 
 ## Staying safe
 

@@ -42,7 +42,7 @@ oddsock --base main --json
 oddsock --pr 42
 ~~~
 
-One-off plans and reviews require only Codex and Git. `--plan` saves the plan and exits. Run `oddsock` and use `/plan` to read it and `/build` to proceed.
+One-off plans and reviews require only Codex and Git, plus Claude Code if you use `--backup`. `--plan` saves the plan and exits. Run `oddsock` and use `/plan` to read it and `/build` to proceed.
 
 One-off reviews use a fresh, ephemeral Codex thread. Add `--independent` to a build or interactive session for the same behaviour. Ordinary independent reviews omit Claude's notes. Follow-up reviews get the previous findings and both the incremental and full diffs to inspect. If Claude pushes back without changing files, the next round uses a fresh reviewer to weigh both sides against the code. It counts towards the round limit. If that review still requests changes, auto mode stops for your decision.
 
@@ -55,7 +55,7 @@ One-off reviews use a fresh, ephemeral Codex thread. Add `--independent` to a bu
 
 PR review uses the signed-in GitHub CLI (`gh`) to read the PR commit IDs. It requires a clean worktree and local history for both branches. It leaves the checkout alone and never posts comments or submits a GitHub review.
 
-Add `--json` to a one-off review to write a single report to stdout. Progress goes to stderr. Inspect `status`, `ok`, `base`, `head`, `findings`, `improvements`, `checks` and session `usage`. A clean comparison yields `no_changes` and skips the model. Store reports outside the reviewed worktree to keep them out of subsequent diffs.
+Add `--json` to a one-off review to write a single report to stdout. Progress goes to stderr. Inspect `status`, `ok`, `reviewer`, `base`, `head`, `findings`, `improvements`, `checks` and session `usage`. A clean comparison yields `no_changes` and skips the model. Store reports outside the reviewed worktree to keep them out of subsequent diffs.
 
 ## Project checks and settings
 
@@ -73,11 +73,11 @@ For reusable defaults, save a trusted JSON file and pass its path explicitly, fo
 }
 ~~~
 
-You can also set `turns`, `settle`, `gpt_model`, `claude_model` and `claude_effort`. Command-line values override file defaults. Providing any `--check` replaces the entire configured list. Odd Sock never auto-loads a project's settings. Checks execute with your account's permissions, including during PR reviews. Use them only with trusted code. Models receive the commands, the outcomes and the last 3,000 bytes of output from a failed check, so keep secrets out of both. JSON reports and transcripts include that output too.
+You can also set `turns`, `settle`, `gpt_model`, `claude_model`, `claude_effort`, `backup`, `backup_model` and `backup_effort`. Command-line values override file defaults. Providing any `--check` replaces the entire configured list. Odd Sock never auto-loads a project's settings. Checks execute with your account's permissions, including during PR reviews. Use them only with trusted code. Models receive the commands, the outcomes and the last 3,000 bytes of output from a failed check, so keep secrets out of both. JSON reports and transcripts include that output too.
 
 Use `/usage` to see the allowance left on both accounts, with reset times. `oddsock --usage` shows the same from any directory. Neither contacts a model. An interactive session also shows a one-line summary at the start and after anything that used a model. Claude's figures come from the text of Claude Code's own `/usage` command, and ChatGPT's come from the Codex app server. If either changes format or you use an API key, that account shows as unavailable.
 
-`/usage` then lists session calls, elapsed model time, token counts and reported dollar cost per CLI. Missing costs show as unavailable. These are provider-reported estimates, not a bill. Cached tokens can be included in input totals. `/new`, switching branches and rewriting history clear the counters.
+`/usage` then lists session calls, elapsed model time, token counts and reported dollar cost per CLI. Missing costs show as unavailable. These are provider-reported estimates, not a bill. Claude Code reports a running total for a resumed session, so Odd Sock adds only what each turn cost. Cached tokens can be included in input totals. `/new`, switching branches and rewriting history clear the counters.
 
 ## Checkpoints and rollback
 
@@ -103,11 +103,29 @@ If Claude is refused permission for a command but still makes edits, the review 
 
 A terminal session uses a short view: one progress line while a model works, the first lines of Claude's report, and the review's summary and findings. `/more` shows the last report and review in full. `/detail` switches to every command and message as it happens, and is remembered. Transcripts always hold the full messages. One-off scripts and piped output use the full view.
 
+### Typing and pasting
+
+Several pasted lines stay together as one message. Odd Sock shows how many there are and waits: press Enter to send, type to add more, or enter `c` to cancel. `exit`, `quit` and `help` work with or without the slash.
+
+### When ChatGPT runs out
+
+Before each build, Odd Sock checks ChatGPT's allowance, so you find out before Claude does any work. If it has run out, or runs out partway, you can press Enter to use a backup reviewer or enter `s` to stop. With `/auto` on, it switches without asking.
+
+The backup is a new Claude session for every review, plan or answer. It cannot edit files, its commands run in a sandbox that cannot write to the project, and any request for more access is refused without asking you. It gets the task, the diff and the builder's note, but not the conversation. It is still Claude checking Claude, so its verdicts say "by the backup reviewer, not ChatGPT". ChatGPT returns when its allowance resets, and is told what the backup last said. Use `/review` then if you want its own view of the work.
+
+The backup uses the same model and effort as Claude. `/model backup sonnet` and `/effort backup high` change that and are remembered. In scripts and `--json` mode, Odd Sock stops with exit code 1 unless you add `--backup`. JSON reports name the `reviewer`.
+
+If Odd Sock cannot read the allowance, for example with an API key, it carries on and offers the backup only if ChatGPT reports that a limit was reached.
+
 ### Choices and questions
 
-If you leave the choice of work open, such as "fix the easiest bug on the list", Claude proposes a pick first. ChatGPT checks the candidates and challenges it before anything is built. You can then press Enter to let Claude weigh that up, or type your decision. With `/auto` on it carries on without waiting. Odd Sock spots this from the wording of the task. Use `/pick <task>` to force it.
+If you leave the choice of work open, such as "fix the easiest bug on the list", Claude proposes a pick first. ChatGPT checks the candidates and challenges it before anything is built. You can then press Enter to let Claude weigh that up, or type your decision. With `/auto` on it carries on without waiting. Odd Sock spots this from the wording of the task. Naming the work, such as "fix a bug in the login screen", skips it. Use `/pick <task>` to force it.
 
 `/ask <question>` asks both models about their reasoning. `/ask claude <question>` and `/ask gpt <question>` ask one. Questions are read-only and also work at the prompt between reviews. The other model is given the question and the answer with its next message. The exception is an independent review, which deliberately starts without the conversation.
+
+Words like "this" and "the above" mean the last thing you were shown, such as a plan, a review or a list of ideas. `/ask gpt` or `/ask claude` with no question asks what that model makes of it.
+
+If a request changes no files, there is nothing to review. When you asked for both, as in "could you both check main for defects", ChatGPT then looks for itself and responds to Claude's answer.
 
 ### Permissions
 

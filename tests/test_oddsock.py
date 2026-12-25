@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -366,6 +367,8 @@ class SessionTests(unittest.TestCase):
         cli.write_text("""#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
+if sys.argv[1] == "app-server":
+    sys.exit(1)
 sys.stdin.read()
 mode = os.environ["FAKE_MODE"]
 if sys.argv[1] == "exec":
@@ -824,7 +827,9 @@ for line in sys.stdin:
             return 0, ""
         self.p.stream.side_effect = respond
         self.p.command("/ask why that way?")
-        self.assertIn("Bash", seen[0][0][seen[0][0].index("--disallowedTools"):])
+        settings = json.loads(seen[0][0][seen[0][0].index("--settings") + 1])
+        self.assertIn(self.p.root, settings["sandbox"]["filesystem"]["denyWrite"])
+        self.assertIn("Edit", settings["hooks"]["PreToolUse"][0]["matcher"])
         self.assertIn("The user asked Claude: why that way?", seen[1][1])
         self.assertIn("claude because", seen[1][1])
         self.p.command("/ask-claude and now?")
@@ -835,9 +840,10 @@ for line in sys.stdin:
         self.assertNotIn("and now?", seen[4][1])
         self.p.command("/ask gpt you?")
         self.assertIn("and now?", seen[5][1])
-        for bad in ("/ask", "/ask gpt", "/ask-claude"):
-            with self.assertRaises(module["PairError"]):
-                self.p.command(bad)
+        self.p.command("/ask gpt")
+        self.assertIn("What do you make of this?", seen[6][1])
+        with self.assertRaises(module["PairError"]):
+            self.p.command("/ask")
 
     def test_builds_are_sandboxed_away_from_git_metadata(self):
         self.p.stream.side_effect = lambda cmd, prompt, on: (
@@ -884,10 +890,18 @@ for line in sys.stdin:
     def test_choices_are_recognised(self):
         for task in ("Take the easiest defect in the example github list", "pick a bug and fix it",
                      "fix the most important open issue in the tracker",
-                     "Fix the easiest CODE bug listed in BUGS.md"):
+                     "Fix the easiest CODE bug listed in BUGS.md", "fix the easiest issue",
+                     "Review the defect backlog, then pick up the easiest defect and fix.",
+                     "Do the next task on the list", "take a bug from our github issues and fix it",
+                     "fix one of the open bugs", "fix any open issue", "choose what to work on"):
             self.assertTrue(module["leaves_a_choice"](task), task)
         for task in ("fix #43", "fix the easiest part of issue 43", "add a search box",
-                     "fix the bug in calc.py", "rename the list view", "pick a nicer colour"):
+                     "fix the bug in calc.py", "rename the list view", "pick a nicer colour",
+                     "Fix a bug in the login screen", "Add an undo feature from the edit menu",
+                     "Add a new feature in settings to export data", "Fix a bug in the todo list",
+                     "Fix one small problem in Reminders.swift", "Let users pick a task from the menu",
+                     "There is a problem in the parser, fix it", "Fix a crash bug in the issues screen",
+                     "Could you both review main. Check for any obvious defects in it"):
             self.assertFalse(module["leaves_a_choice"](task), task)
 
     def test_missing_linux_sandbox_means_asking(self):
@@ -1015,6 +1029,201 @@ else:
         self.p.command("/rollback task")
         self.p.command("/rollback confirm")
         self.assertEqual(self.file.read_text(), "original\n")
+
+    def paste(self, *typed):
+        """Type into a real terminal, one burst per prompt, and return the messages read."""
+        import pty
+        import select
+        script = ("import runpy, sys\nread = runpy.run_path(sys.argv[1])['read_message']\n"
+                  "print('GOT', repr(read('ready> ')), flush=True)")
+        pid, fd = pty.fork()
+        if not pid:
+            os.execv(sys.executable, [sys.executable, "-B", "-c", script, str(SCRIPT)])
+        seen, typed, end = "", list(typed), time.time() + 20
+        prompts = 0
+        while time.time() < end and "GOT" not in seen[:seen.rfind("\n") + 1]:
+            if select.select([fd], [], [], 0.2)[0]:
+                try:
+                    seen += os.read(fd, 65536).decode(errors="replace")
+                except OSError:
+                    break
+            elif typed and seen.count("> ") > prompts:
+                prompts = seen.count("> ")
+                os.write(fd, typed.pop(0).encode())
+        os.close(fd)
+        os.waitpid(pid, 0)
+        return seen[seen.rfind("GOT") + 4:].strip()
+
+    def test_a_paste_stays_one_message_and_waits_for_enter(self):
+        self.assertEqual(self.paste("one line\r"), "'one line'")
+        for ending in ("", "\r"):
+            self.assertEqual(self.paste("fix it\rkeep caf\u00e9\rnot this" + ending, "\r"),
+                             "'fix it\\nkeep caf\u00e9\\nnot this'")
+        self.assertEqual(self.paste("fix it\rlast", "and this\r"), "'fix it\\nlast\\nand this'")
+        self.assertEqual(self.paste("an error\rmore of it", "c\r", "real task\r"), "'real task'")
+
+    def test_plain_words_never_become_tasks(self):
+        self.p.build = Mock(side_effect=AssertionError("built"))
+        for word in ("exit", "quit", "Q", "/quit"):
+            self.assertFalse(self.p.command(word))
+        for word in ("help", "oddsock"):
+            self.assertTrue(self.p.command(word))
+        self.p.build = Mock()
+        self.p.command("/pick a bug\nfrom here")
+        self.assertEqual(self.p.build.call_args[0][0], "a bug\nfrom here")
+
+    def test_both_are_asked_when_nothing_was_edited(self):
+        self.p.claude = Mock(return_value="claude's view")
+        self.p.gpt.return_value = "gpt's view"
+        self.p.command("Explain how this works")
+        self.p.gpt.assert_not_called()
+        self.p.command("Could you both review main? Check for any obvious defects")
+        self.assertIn("claude's view", self.p.gpt.call_args[0][0])
+        self.assertIn("gpt's view", self.p.state["notes"]["claude"][0])
+        self.assertIn("gpt's view", self.p.state["shown"]["text"])
+
+    def test_questions_are_about_what_was_shown_last(self):
+        self.p.claude, answer = Mock(return_value="because"), Pair.claude.__get__(self.p)
+        self.edit()
+        self.p.gpt.return_value = verdict(ideas=["an old idea"])
+        self.p.command("/review")
+        self.p.command("/ask claude and this?")
+        self.assertIn("so what words", self.p.claude.call_args[0][0])
+        self.assertNotIn("Background", self.p.claude.call_args[0][0])
+        self.assertIn("review text", self.p.claude.call_args[0][0])
+        self.p.gpt.return_value = json.dumps(dict(steps=["step one"], criteria=["done"]))
+        self.p.command("/plan something else")
+        with patch.dict(self.p.state, json.loads(json.dumps(self.p.state))):
+            self.p.command("/ask claude what do you make of the above?")
+            asked = self.p.claude.call_args[0][0]
+            self.assertLess(asked.index("Background, an older review"), asked.index("step one"))
+            self.assertTrue(asked.rstrip().endswith("Question: what do you make of the above?"))
+            self.assertNotIn("A plan the user asked", str(self.p.state["notes"]["claude"]))
+        self.p.stream.side_effect = lambda cmd, prompt, on: (
+            on(dict(type="result", result="ok")), (0, ""))[1]
+        answer("next")
+        self.assertIn("step one", self.p.stream.call_args[0][1])
+        answer("next")
+        self.assertNotIn("step one", self.p.stream.call_args[0][1])
+        self.assertIn("A plan the user asked", str(self.p.state["notes"]["gpt"]))
+        self.p.build = Mock()
+        self.p.command("/build")
+        self.assertNotIn("A plan the user asked", str(self.p.state["notes"]["gpt"]))
+        self.p.command("/new")
+        self.assertEqual((self.p.latest, self.p.state.get("shown")), ({}, None))
+
+    def test_questions_and_choices_keep_the_same_tools(self):
+        # Removing a tool makes Claude reload, and charge for, the whole conversation.
+        self.p.stream.side_effect = lambda cmd, prompt, on: (
+            on(dict(type="result", result="ok")), (0, ""))[1]
+        seen = []
+        for options in ({}, dict(talk=True), dict(choosing=True)):
+            self.p.claude("x", **options)
+            cmd = self.p.stream.call_args[0][0]
+            seen.append(cmd[cmd.index("--disallowedTools"):])
+            self.assertNotIn("--tools", cmd)
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(seen[0], seen[2])
+
+    def test_cost_counts_each_turn_once(self):
+        def turn(cost, counted, session="s"):
+            self.p.stream.side_effect = lambda cmd, prompt, on: (on(dict(
+                type="result", result="ok", session_id=session, total_cost_usd=cost,
+                usage=dict(input_tokens=10), modelUsage=dict(m=dict(inputTokens=counted)))),
+                (0, ""))[1]
+            self.p.claude("go")
+            return round(self.p.state["usage"]["Claude"]["usd"], 2)
+        self.assertEqual(turn(1.0, 10), 1.0)
+        self.assertEqual(turn(1.5, 20), 1.5)  # a running total
+        self.assertEqual(turn(2.0, 10), 3.5)  # this turn alone
+        self.assertEqual(turn(0.5, 10, "new"), 4.0)
+        del self.p.state["claude_cost"]  # saved by a version that counted too much
+        self.p.save()
+        self.assertNotIn("usd", Pair(self.args).state["usage"]["Claude"])
+
+    def run_out(self, resets=4000000000):
+        """ChatGPT with nothing left, and a Claude that builds, or reviews when given a schema."""
+        cli = Path(".git/run-out").resolve()
+        cli.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+def say(**m):
+    print(json.dumps(m), flush=True)
+with open('.git/calls', 'a') as f:
+    f.write(' '.join(sys.argv[1:3]) + (' review' if '--json-schema' in sys.argv else '') + '\\n')
+if 'app-server' in sys.argv:
+    for line in sys.stdin:
+        m = json.loads(line)
+        if m['method'] == 'account/rateLimits/read':
+            say(id=m['id'], result=dict(rateLimits=dict(secondary=dict(usedPercent=USED, resetsAt=RESETS))))
+        elif 'id' in m:
+            say(id=m['id'], result={})
+elif 'exec' in sys.argv:
+    sys.stdin.read()
+    say(type='turn.failed', error=dict(message="You've hit your usage limit."))
+elif '--json-schema' in sys.argv:
+    assert 'You are standing in' not in sys.argv and '--no-session-persistence' in sys.argv
+    assert '--resume' not in sys.argv and 'Edit' in sys.argv
+    asked = json.loads(sys.stdin.readline())['message']['content']
+    assert 'git diff' in asked
+    for command in ('for f in *; do cat $f; done', 'gh pr merge 1'):
+        say(type='control_request', request_id='r', request=dict(subtype='can_use_tool',
+            tool_name='Bash', input=dict(command=command)))
+        answer = json.loads(sys.stdin.readline())['response']['response']
+        assert answer['behavior'] == ('deny' if 'merge' in command or not BOX else 'allow'), answer
+    say(type='result', result='done', total_cost_usd=0.5, structured_output=dict(verdict='approve',
+        summary='stand-in view', checked=[], findings=[], improvements=[]))
+else:
+    sys.stdin.read()
+    Path('file').write_text('built')
+    say(type='result', result='builder note')
+""".replace("RESETS", str(resets)).replace("USED", "100").replace(
+            "BOX", str(Pair.contained(dict(command="x")))), encoding="utf-8")
+        cli.chmod(0o755)
+        self.args.claude_bin = self.args.codex_bin = str(cli)
+        self.args.gpt_model = self.args.gpt_effort = None
+        self.p.stream, self.p.gpt = (getattr(Pair, n).__get__(self.p) for n in ("stream", "gpt"))
+        return cli
+
+    def test_script_stops_before_building_unless_a_backup_is_allowed(self):
+        cli = str(self.run_out())
+        cmd = [sys.executable, str(SCRIPT), "--codex-bin", cli, "--claude-bin", cli]
+        result = subprocess.run(cmd + ["change it"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no allowance left until", result.stderr)
+        self.assertIn("--backup", result.stderr)
+        self.assertEqual(self.file.read_text(), "original\n")
+        result = subprocess.run(cmd + ["--backup", "change it"], capture_output=True, text=True,
+                                timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("✓ Approved · by the backup reviewer, not ChatGPT", result.stdout)
+        self.assertIn("ChatGPT has not seen this", result.stdout)
+        self.assertNotIn("exec", Path(".git/calls").read_text())
+        result = subprocess.run(cmd + ["--backup", "--review", "--json"], capture_output=True,
+                                text=True, timeout=30)
+        self.assertEqual(json.loads(result.stdout)["reviewer"], "The backup reviewer")
+
+    def test_backup_is_offered_and_chatgpt_returns(self):
+        self.run_out()
+        self.p.live, self.p.auto = True, False
+        with patch("builtins.input", return_value="s"), self.assertRaises(module["PairError"]):
+            self.p.build("change it")
+        self.assertEqual(self.file.read_text(), "original\n")
+        self.edit()
+        with patch("builtins.input", return_value="") as asked:  # it ran out during a review
+            self.p.command("/review")
+            self.p.command("/review")
+        asked.assert_called_once()
+        report = self.p.state["review"]
+        self.assertEqual((report["reviewer"], report["ok"]), ("The backup reviewer", True))
+        self.assertIn("stood in for you", self.p.state["notes"]["gpt"][0])
+        self.assertEqual(self.p.state["usage"]["Backup reviewer"]["usd"], 1.0)
+        self.p.command("/model backup sonnet")
+        self.assertIn("model sonnet · effort same as Claude", self.out.getvalue())
+        cli = Path(self.args.codex_bin)
+        cli.write_text(cli.read_text().replace("usedPercent=100", "usedPercent=99"))
+        self.p.check_reviewer()
+        self.assertFalse(self.p.standing_in())
 
 
 if __name__ == "__main__":
